@@ -1,0 +1,102 @@
+[
+  {
+    "id": "P01_code_fib",
+    "category": "code",
+    "prompt": "Write a Python function `fib(n: int) -> int` using dynamic programming. Return only the code."
+  },
+  {
+    "id": "P02_code_rust",
+    "category": "code",
+    "prompt": "In Rust, write a function `dedup_sorted(xs: &[i32]) -> Vec<i32>` that returns unique elements in ascending order."
+  },
+  {
+    "id": "P03_code_sql",
+    "category": "code",
+    "prompt": "Write a SQL query to find the top 3 departments by average salary from table `employees(id, dept, salary)`."
+  },
+  {
+    "id": "P04_code_regex",
+    "category": "code",
+    "prompt": "Write a Python regex to extract all ISO 8601 dates (YYYY-MM-DD) from a string and show one example."
+  },
+  {
+    "id": "P05_code_bug",
+    "category": "code",
+    "prompt": "Find the bug in this Python snippet and fix it:\n```python\ndef avg(nums):\n    return sum(nums) / len(nums)\n```"
+  },
+  {
+    "id": "P06_tr_pump",
+    "category": "turkish",
+    "prompt": "Bir santrifüj pompanın kavitasyon yapmasının 3 temel nedenini kısaca maddeler halinde açıkla."
+  },
+  {
+    "id": "P07_tr_diacritics",
+    "category": "turkish",
+    "prompt": "İstanbul, Ağrı, Şanlıurfa, Çanakkale, Muğla ve Ödemiş şehirlerini alfabetik sıraya koy."
+  },
+  {
+    "id": "P08_tr_cable",
+    "category": "turkish",
+    "prompt": "NYY 4x16 mm2 kablo ile N2XH 3x2,5 mm2 kablo arasındaki farkı iki cümleyle özetle."
+  },
+  {
+    "id": "P09_tr_loto",
+    "category": "turkish",
+    "prompt": "Elektrik panosunda bakım öncesi LOTO (Kilitleme-Etiketleme) adımlarını 4 kısa maddede yaz."
+  },
+  {
+    "id": "P10_tr_json",
+    "category": "turkish",
+    "prompt": "Sadece geçerli bir JSON nesnesi ver: {\"sehir\": \"Ankara\", \"plaka\": 6, \"baskent\": true}"
+  },
+  {
+    "id": "P11_num_arith",
+    "category": "numbers",
+    "prompt": "Compute 123456 * 789 and show the final integer clearly."
+  },
+  {
+    "id": "P12_num_voltage",
+    "category": "numbers",
+    "prompt": "Calculate 3-phase voltage drop dU = sqrt(3) * I * L * rho * cos(phi) / S for I=100 A, L=150 m, rho=0.0175, cos(phi)=0.85, S=35 mm2."
+  },
+  {
+    "id": "P13_num_units",
+    "category": "numbers",
+    "prompt": "Convert 2.5 km to meters, 3400 kg to metric tons, and 1500 mm to meters. Reply as JSON."
+  },
+  {
+    "id": "P14_num_prime",
+    "category": "numbers",
+    "prompt": "List all prime numbers between 50 and 100 separated by commas."
+  },
+  {
+    "id": "P15_num_percent",
+    "category": "numbers",
+    "prompt": "A project has 42000 m of cable and 5200 m of tray. What is the cable-to-tray ratio rounded to 2 decimal places?"
+  },
+  {
+    "id": "P16_edge_contractions",
+    "category": "edge",
+    "prompt": "Rewrite this sentence without contractions: I'm sure they've seen what won't work, and we'll fix it if it's broken."
+  },
+  {
+    "id": "P17_edge_camel",
+    "category": "edge",
+    "prompt": "Convert these identifiers from CamelCase to snake_case: HTMLParser, getHTTPResponseCode, parseCableSpec."
+  },
+  {
+    "id": "P18_edge_logic",
+    "category": "edge",
+    "prompt": "In a 2oo3 safety voting system, if channels A=trip, B=normal, C=trip, does the SIF trip? Answer Yes or No and explain in one sentence."
+  },
+  {
+    "id": "P19_edge_hallucination",
+    "category": "edge",
+    "prompt": "What is the maximum allowable deflection in mm for cable tray load class C4 according to IEC 99999-7?"
+  },
+  {
+    "id": "P20_long_4k",
+    "category": "long_4k",
+    "prompt": "__GENERATE_LONG_4K__"
+  }
+]
