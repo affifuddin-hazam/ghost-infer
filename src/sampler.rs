@@ -152,17 +152,32 @@ impl Sampler {
         p
     }
 
-    /// The k best tokens by score (more when scores tie), as (id, score), unordered: the penalised tokens
-    /// scored, and the others from the logits' k + penalised largest, found in one pass that keeps a short
-    /// list (a token outside those cannot beat k unpenalised ones). Scoring every token instead took ~1.5 ms
-    /// for a 248K vocabulary.
+    /// The k best tokens by score (more when scores tie), as (id, score), unordered.
+    /// When penalties are active, applies them to a scratch copy of logits first so the top-k
+    /// selection stays O(V) with a tiny cap (4*k + 64) instead of growing with |pen|.
     fn candidates(&self, logits: &[f32], k: usize, pen: &[u32]) -> Vec<(u32, f32)> {
-        let m = (k + pen.len()).min(logits.len());
-        let mut top: Vec<(u32, f32)> = Vec::with_capacity(4 * m + 64);
+        let mut adjusted: Vec<f32>;
+        let src: &[f32] = if pen.is_empty() {
+            logits
+        } else {
+            adjusted = logits.to_vec();
+            for &id in pen {
+                let idx = id as usize;
+                if idx < adjusted.len() {
+                    adjusted[idx] = self.score(idx, adjusted[idx]);
+                }
+            }
+            &adjusted
+        };
+        let m = k.min(src.len());
+        if m == 0 {
+            return Vec::new();
+        }
         let cap = 4 * m + 64;
+        let mut top: Vec<(u32, f32)> = Vec::with_capacity(cap);
         let mut floor = f32::NEG_INFINITY;
         let mut full = false;
-        for (i, &v) in logits.iter().enumerate() {
+        for (i, &v) in src.iter().enumerate() {
             if full && v.total_cmp(&floor).is_le() {
                 continue;
             }
@@ -170,16 +185,13 @@ impl Sampler {
             if top.len() == cap {
                 top.select_nth_unstable_by(m - 1, |a, b| b.1.total_cmp(&a.1));
                 floor = top[m - 1].1;
-                // keep the ties with the m-th too: which of them counts is decided by the score below
                 let keep = m + top[m..].iter().filter(|c| c.1.total_cmp(&floor).is_eq()).count();
                 top[m..].sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
                 top.truncate(keep);
                 full = keep < cap - 1;
             }
         }
-        let mut cand: Vec<(u32, f32)> = top.into_iter().filter(|c| pen.binary_search(&c.0).is_err()).collect();
-        cand.extend(pen.iter().filter(|&&id| (id as usize) < logits.len()).map(|&id| (id, self.score(id as usize, logits[id as usize]))));
-        cand
+        top
     }
 
     fn next_f32(&mut self) -> f32 {

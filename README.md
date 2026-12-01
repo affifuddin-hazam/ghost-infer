@@ -186,7 +186,8 @@ New in 0.5.0:
   interface. Thanks to [nullbyte61](https://github.com/nullbyte61) for the port.
 - **Inkling 2 Mini, engine preview.** Thinking Machines' looped mixture of experts (UD-Q3_K_XL, 13.6 GB) on an
   8 GB RTX 2060 SUPER: about 21 tokens/s writing (llama.cpp's best on the same PC: 16.8) and 47 reading a
-  prompt. Command line only for now (`ghost-infer inkling-gpu-gen`); chat, the app and the server come next.
+  prompt. Runs on the CLI (`ghost-infer inkling-gpu-gen`) and through the OpenAI-compatible server
+  (`ghost-infer serve Inkling-2-Mini-UD-Q4_K_M.gguf --gpu --ctx 16384`); chat page and desktop app come next.
 - **Fixes.** Markdown tables no longer crash the app, and GTX 10 series cards build the GPU kernels again.
 
 New in 0.4.0:

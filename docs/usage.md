@@ -34,6 +34,7 @@ ghost-infer run   Qwen3-8B-Q4_K_M.gguf -p "Explain DNS." -t 0 --gpu --draft Qwen
 | `-t`, `--temp <f>` | 0.7 | temperature; `0` = greedy |
 | `--top-k <n>` | 40 | keep the k most likely tokens (`0` = all) |
 | `--top-p <f>` | 0.9 | nucleus sampling cut-off |
+| `--repeat-penalty <f>` | 1.0 | repetition penalty over recent tokens (`1.0` = off) |
 | `--seed <n>` | time | sampling seed |
 | `--ctx <n>` | `run`, `bench`: 2048; `chat`, `serve`: as much as fits | context window in tokens. On the GPU `chat` and `serve` take the longest that fits in the free memory, keeping 384 MB spare (on Windows, going over does not fail: the driver quietly moves memory to system RAM and everything slows down); on the CPU 4096 |
 | `--kv <f16\|int8>` | int8 (`GHOST_INFER_KV`) | GPU KV cache format: int8 holds about twice the context of f16 |
@@ -63,7 +64,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 
 | Endpoint | |
 |---|---|
-| `POST /v1/chat/completions` | `messages` (system / user / assistant / tool, text content), `tools`, `tool_choice` (`"none"` hides the tools), `stream`, `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `seed`, `stop`, `stream_options.include_usage`, `chat_template_kwargs.enable_thinking` |
+| `POST /v1/chat/completions` | `messages` (system / user / assistant / tool, text content), `tools`, `tool_choice` (`"none"` hides the tools), `stream`, `max_tokens` / `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `repeat_penalty`, `seed`, `stop`, `stream_options.include_usage`, `chat_template_kwargs.enable_thinking`, `reasoning_format` (`"none"` keeps inline `<think>` tags) |
 | `POST /v1/completions` | the same with a raw `prompt` instead of messages (no chat template) |
 | `GET /v1/models` | the loaded model (its file name) and its `context_length` |
 | `GET /api/models` | the GGUF files in the model's folder, the current model, one being loaded, and for calls: `voice` (loaded), `call_model` (the model a call talks to now) and `together` (the chat and call models both loaded) |
