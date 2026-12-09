@@ -825,7 +825,7 @@ __global__ void ink_await(volatile const int* ack, const int* posp, int h, volat
     const int want = posp[1] * 64 + h + 1;
     const long long t0 = clock64();
     while (*ack != want) {
-        if (clock64() - t0 > 1200000000LL) { *err = want; return; }
+        if (clock64() - t0 > 3000000000LL) { *err = want; return; }
 #if __CUDA_ARCH__ >= 700
         __nanosleep(200);
 #endif
@@ -2228,6 +2228,19 @@ impl<'a> GpuInkling<'a> {
         Ok(())
     }
 
+    /// Clears the recurrent short-conv states and resets position to 0 for a new conversation.
+    pub fn reset(&mut self) -> Result<(), String> {
+        let a = api()?;
+        a.check(unsafe { (a.f.cuCtxSynchronize)() }, "reset pre-sync")?;
+        if let Some(hp) = &self.hops {
+            hp.err.set::<i32>(0, 0);
+        }
+        self.pos = 0;
+        zero(&self.conv)?;
+        a.check(unsafe { (a.f.cuCtxSynchronize)() }, "reset sync")?;
+        Ok(())
+    }
+
     /// One token; returns its logits (unpadded vocabulary).
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, String> {
         let t = std::time::Instant::now();
@@ -2302,6 +2315,9 @@ impl<'a> GpuInkling<'a> {
             }
             if self.gmode == 2 {
                 let a = api()?;
+                if let Some(hp) = &self.hops {
+                    hp.err.set::<i32>(0, 0);
+                }
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 let t = std::time::Instant::now();
                 a.check(unsafe { (a.f.cuGraphLaunch)(self.graphs[0], self.mm.k.stream) }, "graph launch")?;

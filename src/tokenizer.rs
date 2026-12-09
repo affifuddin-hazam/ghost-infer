@@ -20,6 +20,8 @@ enum PreTokenizer {
     Glm4,
     /// Qwen3.5 ("qwen35"): the Qwen2 regex with combining marks (`\p{M}`) counted with the letters.
     Qwen35,
+    /// GPT-4o / o200k_base ("gpt-4o", "inkling2"): case-aware letters+marks with attached contractions, 1-3 digits.
+    Gpt4o,
 }
 
 pub struct Tokenizer {
@@ -194,6 +196,81 @@ fn split_qwen2(text: &str, digits: usize, marks: bool, out: &mut Vec<String>) {
     }
 }
 
+/// Splits text the way the GPT-4o / o200k_base (and Inkling 2) regex does:
+/// `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?`
+/// `|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?`
+/// `|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+fn split_gpt4o(text: &str, out: &mut Vec<String>) {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let is_nl = |c: char| c == '\r' || c == '\n';
+    let is_l_or_m = |c: char| is_letter(c) || is_mark(c);
+    let is_upper_set = |c: char| is_l_or_m(c) && !c.is_lowercase();
+    let is_lower_set = |c: char| is_l_or_m(c) && !c.is_uppercase();
+    let is_sym = |c: char| !c.is_whitespace() && !is_letter(c) && !is_number(c);
+    let run = |mut j: usize, pred: &dyn Fn(char) -> bool| {
+        while j < n && pred(chars[j]) {
+            j += 1;
+        }
+        j
+    };
+    let contraction_len = |pos: usize| -> usize {
+        if pos + 1 < n && chars[pos] == '\'' {
+            let a = chars[pos + 1].to_ascii_lowercase();
+            let b = chars.get(pos + 2).map(|c| c.to_ascii_lowercase());
+            if matches!((a, b), ('r', Some('e')) | ('v', Some('e')) | ('l', Some('l'))) {
+                return 3;
+            }
+            if matches!(a, 's' | 't' | 'm' | 'd') {
+                return 2;
+            }
+        }
+        0
+    };
+    let mut i = 0;
+    while i < n {
+        let c = chars[i];
+        let piece_end: usize = 'm: {
+            // 1 & 2. Optional non-(\r|\n|\p{L}|\p{N}) prefix + letters/marks + optional contraction
+            let lead = if !is_nl(c) && !is_letter(c) && !is_number(c) && !is_mark(c) { 1 } else { 0 };
+            let start = i + lead;
+            if start < n && is_l_or_m(chars[start]) {
+                let u_end = run(start, &is_upper_set);
+                let l_end = run(u_end, &is_lower_set);
+                let word_end = if l_end > u_end {
+                    l_end
+                } else if let Some(last_l) = (start..u_end).rev().find(|&k| is_lower_set(chars[k])) {
+                    last_l + 1
+                } else {
+                    u_end
+                };
+                break 'm word_end + contraction_len(word_end);
+            }
+            // 3. \p{N}{1,3}
+            if is_number(c) {
+                break 'm run(i, &is_number).min(i + 3);
+            }
+            // 4.  ?[^\s\p{L}\p{N}]+[\r\n/]*
+            let sym_start = if c == ' ' && i + 1 < n && is_sym(chars[i + 1]) { i + 1 } else { i };
+            if is_sym(chars[sym_start]) {
+                let e = run(sym_start, &is_sym);
+                break 'm run(e, &|ch| is_nl(ch) || ch == '/');
+            }
+            // 5-7. whitespace: \s*[\r\n]+ | \s+(?!\S) | \s+
+            let ws_end = run(i, &char::is_whitespace);
+            if let Some(last_nl) = (i..ws_end).rev().find(|&k| is_nl(chars[k])) {
+                break 'm last_nl + 1;
+            }
+            if ws_end == n || ws_end - i == 1 {
+                break 'm ws_end;
+            }
+            ws_end - 1
+        };
+        out.push(chars[i..piece_end].iter().collect());
+        i = piece_end;
+    }
+}
+
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> Result<Tokenizer, String> {
         let model = g.get("tokenizer.ggml.model").and_then(Value::as_str).unwrap_or("");
@@ -206,6 +283,7 @@ impl Tokenizer {
             // Llama 3's regex is GLM-4's
             "glm4" | "llama-bpe" => PreTokenizer::Glm4,
             "qwen35" => PreTokenizer::Qwen35,
+            "inkling2" | "gpt-4o" => PreTokenizer::Gpt4o,
             _ => PreTokenizer::Gpt2,
         };
 
@@ -321,6 +399,7 @@ impl Tokenizer {
             PreTokenizer::Qwen2 => split_qwen2(text, 1, false, &mut pieces),
             PreTokenizer::Glm4 => split_qwen2(text, 3, false, &mut pieces),
             PreTokenizer::Qwen35 => split_qwen2(text, 1, true, &mut pieces),
+            PreTokenizer::Gpt4o => split_gpt4o(text, &mut pieces),
             PreTokenizer::Gpt2IsolatedDigits => {
                 let mut chunk = String::new();
                 for c in text.chars() {
@@ -478,6 +557,24 @@ mod tests {
         assert_eq!(split(text, true), ["cafe\u{301}", " x", " \u{301}\u{301}", "!"]);
         assert_eq!(split(text, false), ["cafe", "\u{301}", " x", " \u{301}\u{301}!"]);
         assert!(is_mark('\u{301}') && is_mark('\u{94d}') && !is_mark('e') && !is_mark('\u{2ff}'));
+    }
+
+    #[test]
+    fn gpt4o_split_matches_regex() {
+        let split = |s: &str| {
+            let mut v = Vec::new();
+            split_gpt4o(s, &mut v);
+            v
+        };
+        assert_eq!(split("Hello world"), ["Hello", " world"]);
+        assert_eq!(split("don't I'm I'M"), ["don't", " I'm", " I'M"]);
+        assert_eq!(split("fooBar HTMLParser HTML"), ["foo", "Bar", " HTMLParser", " HTML"]);
+        assert_eq!(split("(hello) 1234567"), ["(hello", ")", " ", "123", "456", "7"]);
+        assert_eq!(split("a.\n\nb"), ["a", ".\n\n", "b"]);
+        assert_eq!(split("x  \n  y"), ["x", "  \n", " ", " y"]);
+        assert_eq!(split("a  b"), ["a", " ", " b"]);
+        assert_eq!(split("end   "), ["end", "   "]);
+        assert_eq!(split("İstanbul ığüşöç"), ["İstanbul", " ığüşöç"]);
     }
 
     #[test]

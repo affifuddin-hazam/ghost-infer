@@ -208,6 +208,7 @@ struct Loaded {
     glm: bool,      // GLM-4's chat format instead of ChatML
     mistral: bool,  // Mistral's chat format ([INST] ... [/INST]) instead of ChatML
     llama3: bool,   // Llama 3's chat format (<|start_header_id|> ... <|eot_id|>) instead of ChatML
+    inkling: bool,  // Inkling 2's chat format (<|message_user|><|content_text|>...<|end_message|>)
     coder: bool,   // Qwen3-Coder's tool format (XML) instead of Qwen3's (JSON)
     keep_thinking: bool, // earlier replies keep their thinking (Qwen3.8: preserve_thinking, on unless turned off)
     backend: String, // where it runs, e.g. "GPU NVIDIA GeForce RTX 2060 SUPER (sm_75, ...)"
@@ -237,7 +238,7 @@ struct Shared {
     status: Mutex<Status>,
     dirs: Mutex<Vec<PathBuf>>, // the model's folder, then any --models folders, and those added since (/api/models/folders)
     download_dir: Option<PathBuf>, // the first --models folder: where a downloaded model goes
-    defaults: (f32, usize, f32, usize),
+    defaults: (f32, usize, f32, usize, f32),
     think_default: bool,
     harness: Mutex<crate::tools::Settings>,
     /// the tool groups of the last agent request: after a model loads, the agent prompt's opening with these is
@@ -350,7 +351,7 @@ pub fn serve(o: &Opts, host: &str, port: u16) -> Result<(), String> {
         status: Mutex::new(Status { loading: (!start_idle).then(|| model_id(&o.model)), ..Default::default() }),
         dirs: Mutex::new(dirs),
         download_dir: o.models.first().cloned(),
-        defaults: (o.temp, o.top_k, o.top_p, o.max_new),
+        defaults: (o.temp, o.top_k, o.top_p, o.max_new, o.repeat_penalty),
         think_default: !o.no_think,
         harness: Mutex::new({
             let s = crate::tools::Settings::load();
@@ -618,6 +619,7 @@ fn loaded(id: &str, g: &crate::gguf::Gguf, engine: &Engine) -> Loaded {
         glm: fmt.as_ref().is_some_and(|f| f.glm),
         mistral: fmt.as_ref().is_some_and(|f| f.mistral),
         llama3: fmt.as_ref().is_some_and(|f| f.llama3),
+        inkling: fmt.as_ref().is_some_and(|f| f.inkling),
         coder: fmt.as_ref().is_some_and(|f| f.coder),
         keep_thinking: fmt.as_ref().is_some_and(|f| f.keep_thinking),
         backend: engine.backend.describe(),
@@ -716,7 +718,11 @@ fn run(engine: &mut Engine, model: &str, job: Job) {
     // the caches go to the conversation this prompt continues (one parked in system memory comes back, the one
     // they held is parked when it is another: Engine::adopt); then the part of the prompt they hold is reused
     // (at least one token is read anew, which gives the logits for the first reply token)
-    let keep = engine.adopt(&ids).min(ids.len() - 1);
+    let keep = if std::env::var_os("GHOST_INFER_INK_NO_REUSE").is_some() {
+        0
+    } else {
+        engine.adopt(&ids).min(ids.len() - 1)
+    };
     // the prompt rewrote what the cache read (a reply written back differently, an edited message): where, as a
     // recurrent model then goes back to a snapshot before it and reads the rest again
     if keep + 64 < engine.hist.len() && keep + 1 < ids.len() {
@@ -758,7 +764,11 @@ fn run(engine: &mut Engine, model: &str, job: Job) {
         sampler = sampler.with_presence(job.style.presence, said, move |id| is_word(&tok.token_bytes(id, false)));
     }
     if job.style.repetition > 1.0 {
-        sampler = sampler.with_repetition(job.style.repetition, ids.iter().copied());
+        let tok = &engine.tok;
+        sampler = sampler.with_repetition(
+            job.style.repetition,
+            ids.iter().copied().filter(|&id| !tok.is_special(id)),
+        );
     }
     if job.style.dry > 0.0 {
         // its own recent replies, a line break after each, then what it says: only repeating itself is held back.
@@ -783,10 +793,43 @@ fn run(engine: &mut Engine, model: &str, job: Job) {
     let limit = job.style.sentences;
     let mut all = String::new(); // the reply so far, for its sentences
     let mut tags = job.style.spoken.then(VoiceTags::default);
+    const DEGEN_REPEAT_LIMIT: usize = 64;
+    let is_chat = matches!(job.kind, Kind::Chat);
+    let mut last_tok: Option<u32> = None;
+    let mut same_run: usize = 0;
     speed::start(ids.len() - reused, t0);
     let result = engine.generate_with(&ids[keep..], max_new, &mut sampler, &mut |id| {
         speed::token();
-        let piece = utf8.push(&tok.token_bytes(id, true));
+        if Some(id) == last_tok {
+            same_run += 1;
+            if same_run >= DEGEN_REPEAT_LIMIT {
+                return Err(format!("degeneration guard: model repeated token {id} {same_run} times in a row"));
+            }
+        } else {
+            last_tok = Some(id);
+            same_run = 1;
+        }
+        let raw_bytes = tok.token_bytes(id, true);
+        if is_chat && tok.is_special(id) {
+            let s = std::str::from_utf8(&raw_bytes).unwrap_or("");
+            let allowed = matches!(
+                s,
+                "<|message_model|>"
+                    | "<|content_thinking|>"
+                    | "<|content_text|>"
+                    | "<|content_invoke_tool_json|>"
+                    | "<|end_message|>"
+                    | "<|content_model_end_sampling|>"
+                    | "<think>"
+                    | "</think>"
+                    | "<tool_call>"
+                    | "</tool_call>"
+            );
+            if !allowed {
+                return Err(format!("degeneration guard: unexpected special token {s:?} (id {id})"));
+            }
+        }
+        let piece = utf8.push(&raw_bytes);
         let piece = match tags.as_mut() {
             Some(t) => t.push(&piece),
             None => piece,
@@ -1958,7 +2001,7 @@ fn handle(mut conn: TcpStream, work: &mpsc::Sender<Work>, shared: &Shared) -> Re
         _ => {}
     }
     // everything else needs a running model
-    let Some(Loaded { id: model_id, ctx, chat_ok, default_system, thinking, glm, mistral, llama3, coder, keep_thinking, .. }) = current.filter(|_| loading.is_none()) else {
+    let Some(Loaded { id: model_id, ctx, chat_ok, default_system, thinking, glm, mistral, llama3, inkling, coder, keep_thinking, .. }) = current.filter(|_| loading.is_none()) else {
         if matches!(req.path.trim_end_matches('/'), "/v1/chat/completions" | "/v1/completions" | "/v1/models") {
             let msg = match loading.as_deref() {
                 Some(what) => format!("loading {what}; try again in a moment"),
@@ -2003,6 +2046,7 @@ fn handle(mut conn: TcpStream, work: &mpsc::Sender<Work>, shared: &Shared) -> Re
         Err(e) => return respond(&mut conn, 400, &error_body(&format!("request body: {e}"))),
     };
     let prompt = match (chat, glm, mistral) {
+        (true, ..) if inkling => chat_prompt_inkling(&body, think_default),
         (true, true, _) => chat_prompt_glm(&body, think_default, thinking),
         (true, _, true) => chat_prompt_mistral(&body),
         (true, ..) if llama3 => chat_prompt_llama3(&body),
@@ -2037,7 +2081,7 @@ fn handle(mut conn: TcpStream, work: &mpsc::Sender<Work>, shared: &Shared) -> Re
             dry: f("dry_multiplier").unwrap_or(0.0) as f32,
             sentences: f("max_sentences").unwrap_or(0.0) as usize,
             spoken: false,
-            repetition: f("repetition_penalty").unwrap_or(1.0) as f32,
+            repetition: f("repetition_penalty").or_else(|| f("repeat_penalty")).unwrap_or(defaults.4 as f64) as f32,
         },
         stop,
         lead,
@@ -2062,11 +2106,19 @@ fn handle(mut conn: TcpStream, work: &mpsc::Sender<Work>, shared: &Shared) -> Re
             obj(vec![("index", num(0)), ("text", str(text.unwrap_or(""))), ("logprobs", Json::Null), ("finish_reason", finish)])
         }
     };
+    // Inkling 2 emits <|message_model|><|content_thinking|>...<|end_message|><|message_model|><|content_text|>...<|end_message|>;
+    // by default split thinking into OpenAI `reasoning_content` (so clients render it separately and do not resend it
+    // in multi-turn history); pass `"reasoning_format": "none"` to keep `<think>...</think>` inline.
+    let split_think = match body.get("reasoning_format").and_then(Json::as_str) {
+        Some("none") => false,
+        Some(_) => true,
+        None => inkling,
+    };
+    let mut ink_stream = (chat && inkling).then(InklingStream::default);
     // tool calls (chat requests with tools): split out of the text, sent as OpenAI's `tool_calls`
     let mut calls = (chat && !request_tools(&body).is_empty()).then(ToolCalls::default);
-    // "reasoning_format": "deepseek" (as llama.cpp takes it; claude-local's router sends it): the thinking goes
-    // out as `reasoning_content`, not inside the content between <think> tags
-    let mut think = (chat && body.get("reasoning_format").and_then(Json::as_str).is_some_and(|f| f != "none")).then(ThinkSplit::default);
+    // non-Inkling models with "reasoning_format": "deepseek" (etc.) split <think>...</think> via ThinkSplit
+    let mut think = (chat && !inkling && split_think).then(ThinkSplit::default);
     let call_json = |index: usize, name: &str, arguments: &str| -> Json {
         obj(vec![
             ("index", num(index as f64)),
@@ -2098,6 +2150,15 @@ fn handle(mut conn: TcpStream, work: &mpsc::Sender<Work>, shared: &Shared) -> Re
                 Event::Error(code, e) => return respond(&mut conn, code, &error_body(&e)),
                 Event::Done { finish, prompt_tokens, completion_tokens } => {
                     let mut reasoning = String::new();
+                    if let Some(ink) = ink_stream.as_mut() {
+                        if split_think {
+                            let (r, c) = ink.push_split(&text);
+                            let (r2, c2) = ink.finish_split();
+                            (reasoning, text) = (r + &r2, c + &c2);
+                        } else {
+                            text = ink.push(&text) + &ink.finish();
+                        }
+                    }
                     if let Some(th) = think.as_mut() {
                         let (r, c) = th.push(&text);
                         let (r2, c2) = th.finish();
@@ -2167,21 +2228,25 @@ fn handle(mut conn: TcpStream, work: &mpsc::Sender<Work>, shared: &Shared) -> Re
         }
         Ok(())
     };
+    let send_reasoning = |conn: &mut TcpStream, r: &str| -> Result<(), String> {
+        if r.is_empty() {
+            return Ok(());
+        }
+        let d = obj(vec![("index", num(0)), ("delta", obj(vec![("reasoning_content", str(r))])), ("finish_reason", Json::Null)]);
+        sse(conn, &chunk(vec![d], None)).map_err(|e| e.to_string())
+    };
     for ev in events {
         match ev {
             Event::Text(t) if t.is_empty() => {}
             Event::Text(t) => {
-                let t = match think.as_mut() {
-                    Some(th) => {
-                        let (reasoning, content) = th.push(&t);
-                        if !reasoning.is_empty() {
-                            let d = obj(vec![("index", num(0)), ("delta", obj(vec![("reasoning_content", str(&reasoning))])), ("finish_reason", Json::Null)]);
-                            sse(&mut conn, &chunk(vec![d], None)).map_err(|e| e.to_string())?;
-                        }
-                        content
-                    }
-                    None => t,
+                let (reasoning, t) = if let Some(ink) = ink_stream.as_mut() {
+                    if split_think { ink.push_split(&t) } else { (String::new(), ink.push(&t)) }
+                } else if let Some(th) = think.as_mut() {
+                    th.push(&t)
+                } else {
+                    (String::new(), t)
                 };
+                send_reasoning(&mut conn, &reasoning)?;
                 if t.is_empty() {
                     continue;
                 }
@@ -2196,19 +2261,20 @@ fn handle(mut conn: TcpStream, work: &mpsc::Sender<Work>, shared: &Shared) -> Re
                 break;
             }
             Event::Done { finish, prompt_tokens, completion_tokens } => {
-                if let Some(th) = think.as_mut() {
-                    let (reasoning, content) = th.finish();
-                    if !reasoning.is_empty() {
-                        let d = obj(vec![("index", num(0)), ("delta", obj(vec![("reasoning_content", str(&reasoning))])), ("finish_reason", Json::Null)]);
-                        sse(&mut conn, &chunk(vec![d], None)).map_err(|e| e.to_string())?;
-                    }
-                    if !content.is_empty() {
-                        let parts = match calls.as_mut() {
-                            Some(tc) => tc.push(&content),
-                            None => vec![Part::Text(content)],
-                        };
-                        send_parts(&mut conn, parts, &mut first)?;
-                    }
+                let (reasoning, tail) = if let Some(ink) = ink_stream.as_mut() {
+                    if split_think { ink.finish_split() } else { (String::new(), ink.finish()) }
+                } else if let Some(th) = think.as_mut() {
+                    th.finish()
+                } else {
+                    (String::new(), String::new())
+                };
+                send_reasoning(&mut conn, &reasoning)?;
+                if !tail.is_empty() {
+                    let parts = match calls.as_mut() {
+                        Some(tc) => tc.push(&tail),
+                        None => vec![Part::Text(tail)],
+                    };
+                    send_parts(&mut conn, parts, &mut first)?;
                 }
                 if let Some(tc) = calls.as_mut() {
                     send_parts(&mut conn, tc.finish(), &mut first)?;
@@ -2261,6 +2327,294 @@ impl ThinkSplit {
     fn finish(&mut self) -> (String, String) {
         let rest = std::mem::take(&mut self.held);
         if self.inside { (rest, String::new()) } else { (String::new(), rest) }
+    }
+}
+
+/// Translates Inkling 2's channel-tagged output stream:
+///   `<|message_model|><|content_thinking|>...<|end_message|>` -> `<think>...</think>`
+///   `<|message_model|><|content_text|>...<|end_message|>`     -> plain text
+///   `<|message_model|>{fn}<|content_invoke_tool_json|>{"name":...,"args":...}<|end_message|>`
+///     -> `<tool_call>\n{"name": ..., "arguments": ...}\n</tool_call>`
+/// so downstream `ThinkSplit`, `ToolCalls`, SSE streaming, and OpenAI clients work uniformly.
+#[derive(Default)]
+struct InklingStream {
+    mode: InkMode,
+    held: String,
+    tool_buf: String,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum InkMode {
+    #[default]
+    Idle,
+    Header,
+    Thinking,
+    Text,
+    ToolJson,
+}
+
+impl InklingStream {
+    fn push(&mut self, piece: &str) -> String {
+        self.held.push_str(piece);
+        let mut out = String::new();
+        loop {
+            match self.mode {
+                InkMode::Idle => {
+                    const OPEN: &str = "<|message_model|>";
+                    const STRAY: [&str; 8] = [
+                        "<|end_message|>",
+                        "<|content_model_end_sampling|>",
+                        "<|content_thinking|>",
+                        "<|content_text|>",
+                        "<|content_invoke_tool_json|>",
+                        "<|message_user|>",
+                        "<|message_system|>",
+                        "<|message_tool|>",
+                    ];
+                    let next_open = self.held.find(OPEN).map(|at| (at, OPEN.len(), true));
+                    let next_stray = STRAY
+                        .iter()
+                        .filter_map(|tag| self.held.find(tag).map(|at| (at, tag.len(), false)))
+                        .min_by_key(|x| x.0);
+                    let hit = match (next_open, next_stray) {
+                        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                        (a, b) => a.or(b),
+                    };
+                    if let Some((at, len, is_open)) = hit {
+                        out.push_str(&self.held[..at]);
+                        self.held.drain(..at + len);
+                        if is_open {
+                            self.mode = InkMode::Header;
+                        }
+                        continue;
+                    }
+                    let keep = STRAY
+                        .iter()
+                        .chain(std::iter::once(&OPEN))
+                        .map(|t| partial_suffix(&self.held, t))
+                        .max()
+                        .unwrap_or(0);
+                    let ready = self.held.len() - keep;
+                    if ready > 0 {
+                        out.push_str(&self.held.drain(..ready).collect::<String>());
+                    }
+                    break;
+                }
+                InkMode::Header => {
+                    const THINK: &str = "<|content_thinking|>";
+                    const TEXT: &str = "<|content_text|>";
+                    const TOOL: &str = "<|content_invoke_tool_json|>";
+                    const END: &str = "<|end_message|>";
+                    let hit = [(THINK, InkMode::Thinking), (TEXT, InkMode::Text), (TOOL, InkMode::ToolJson), (END, InkMode::Idle)]
+                        .into_iter()
+                        .filter_map(|(tag, next)| self.held.find(tag).map(|pos| (pos, tag.len(), next)))
+                        .min_by_key(|x| x.0);
+                    if let Some((pos, len, next)) = hit {
+                        self.held.drain(..pos + len);
+                        self.mode = next;
+                        if next == InkMode::Thinking {
+                            out.push_str("<think>");
+                        } else if next == InkMode::ToolJson {
+                            self.tool_buf.clear();
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                InkMode::Thinking | InkMode::Text => {
+                    const END: &str = "<|end_message|>";
+                    if let Some(at) = self.held.find(END) {
+                        out.push_str(&self.held[..at]);
+                        self.held.drain(..at + END.len());
+                        if self.mode == InkMode::Thinking {
+                            out.push_str("</think>");
+                        }
+                        self.mode = InkMode::Idle;
+                        continue;
+                    }
+                    let keep = partial_suffix(&self.held, END);
+                    let ready = self.held.len() - keep;
+                    if ready > 0 {
+                        out.push_str(&self.held.drain(..ready).collect::<String>());
+                    }
+                    break;
+                }
+                InkMode::ToolJson => {
+                    const END: &str = "<|end_message|>";
+                    if let Some(at) = self.held.find(END) {
+                        self.tool_buf.push_str(&self.held[..at]);
+                        self.held.drain(..at + END.len());
+                        let raw = std::mem::take(&mut self.tool_buf);
+                        if let Ok(j) = Json::parse(raw.trim()) {
+                            let name = j.get("name").and_then(Json::as_str).unwrap_or("");
+                            let args = j.get("args").or_else(|| j.get("arguments")).cloned().unwrap_or_else(|| obj(Vec::new()));
+                            let norm = obj(vec![("name", str(name)), ("arguments", args)]).to_string();
+                            out.push_str(&format!("<tool_call>\n{norm}\n</tool_call>"));
+                        } else {
+                            out.push_str(&raw);
+                        }
+                        self.mode = InkMode::Idle;
+                        continue;
+                    }
+                    let keep = partial_suffix(&self.held, END);
+                    let ready = self.held.len() - keep;
+                    if ready > 0 {
+                        self.tool_buf.push_str(&self.held.drain(..ready).collect::<String>());
+                    }
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Splits Inkling 2's channel-tagged output directly into `(reasoning, content)`.
+    /// `<|content_thinking|>...<|end_message|>` goes to `reasoning`; `<|content_text|>` and tool calls go to `content`.
+    /// Literal `<think>` tags inside `<|content_text|>` are preserved untouched in `content`.
+    fn push_split(&mut self, piece: &str) -> (String, String) {
+        self.held.push_str(piece);
+        let (mut reasoning, mut content) = (String::new(), String::new());
+        loop {
+            match self.mode {
+                InkMode::Idle => {
+                    const OPEN: &str = "<|message_model|>";
+                    const STRAY: [&str; 8] = [
+                        "<|end_message|>",
+                        "<|content_model_end_sampling|>",
+                        "<|content_thinking|>",
+                        "<|content_text|>",
+                        "<|content_invoke_tool_json|>",
+                        "<|message_user|>",
+                        "<|message_system|>",
+                        "<|message_tool|>",
+                    ];
+                    let next_open = self.held.find(OPEN).map(|at| (at, OPEN.len(), true));
+                    let next_stray = STRAY
+                        .iter()
+                        .filter_map(|tag| self.held.find(tag).map(|at| (at, tag.len(), false)))
+                        .min_by_key(|x| x.0);
+                    let hit = match (next_open, next_stray) {
+                        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                        (a, b) => a.or(b),
+                    };
+                    if let Some((at, len, is_open)) = hit {
+                        content.push_str(&self.held[..at]);
+                        self.held.drain(..at + len);
+                        if is_open {
+                            self.mode = InkMode::Header;
+                        }
+                        continue;
+                    }
+                    let keep = STRAY
+                        .iter()
+                        .chain(std::iter::once(&OPEN))
+                        .map(|t| partial_suffix(&self.held, t))
+                        .max()
+                        .unwrap_or(0);
+                    let ready = self.held.len() - keep;
+                    if ready > 0 {
+                        content.push_str(&self.held.drain(..ready).collect::<String>());
+                    }
+                    break;
+                }
+                InkMode::Header => {
+                    const THINK: &str = "<|content_thinking|>";
+                    const TEXT: &str = "<|content_text|>";
+                    const TOOL: &str = "<|content_invoke_tool_json|>";
+                    const END: &str = "<|end_message|>";
+                    let hit = [(THINK, InkMode::Thinking), (TEXT, InkMode::Text), (TOOL, InkMode::ToolJson), (END, InkMode::Idle)]
+                        .into_iter()
+                        .filter_map(|(tag, next)| self.held.find(tag).map(|pos| (pos, tag.len(), next)))
+                        .min_by_key(|x| x.0);
+                    if let Some((pos, len, next)) = hit {
+                        self.held.drain(..pos + len);
+                        self.mode = next;
+                        if next == InkMode::ToolJson {
+                            self.tool_buf.clear();
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                InkMode::Thinking | InkMode::Text => {
+                    const END: &str = "<|end_message|>";
+                    if let Some(at) = self.held.find(END) {
+                        let dst = if self.mode == InkMode::Thinking { &mut reasoning } else { &mut content };
+                        dst.push_str(&self.held[..at]);
+                        self.held.drain(..at + END.len());
+                        self.mode = InkMode::Idle;
+                        continue;
+                    }
+                    let keep = partial_suffix(&self.held, END);
+                    let ready = self.held.len() - keep;
+                    if ready > 0 {
+                        let dst = if self.mode == InkMode::Thinking { &mut reasoning } else { &mut content };
+                        dst.push_str(&self.held.drain(..ready).collect::<String>());
+                    }
+                    break;
+                }
+                InkMode::ToolJson => {
+                    const END: &str = "<|end_message|>";
+                    if let Some(at) = self.held.find(END) {
+                        self.tool_buf.push_str(&self.held[..at]);
+                        self.held.drain(..at + END.len());
+                        let raw = std::mem::take(&mut self.tool_buf);
+                        if let Ok(j) = Json::parse(raw.trim()) {
+                            let name = j.get("name").and_then(Json::as_str).unwrap_or("");
+                            let args = j.get("args").or_else(|| j.get("arguments")).cloned().unwrap_or_else(|| obj(Vec::new()));
+                            let norm = obj(vec![("name", str(name)), ("arguments", args)]).to_string();
+                            content.push_str(&format!("<tool_call>\n{norm}\n</tool_call>"));
+                        } else {
+                            content.push_str(&raw);
+                        }
+                        self.mode = InkMode::Idle;
+                        continue;
+                    }
+                    let keep = partial_suffix(&self.held, END);
+                    let ready = self.held.len() - keep;
+                    if ready > 0 {
+                        self.tool_buf.push_str(&self.held.drain(..ready).collect::<String>());
+                    }
+                    break;
+                }
+            }
+        }
+        (reasoning, content)
+    }
+
+    fn finish_split(&mut self) -> (String, String) {
+        let (mut reasoning, mut content) = (String::new(), String::new());
+        let rest = std::mem::take(&mut self.held);
+        match self.mode {
+            InkMode::Thinking => reasoning.push_str(&rest),
+            InkMode::Text | InkMode::Idle => content.push_str(&rest),
+            InkMode::ToolJson => {
+                self.tool_buf.push_str(&rest);
+                content.push_str(&std::mem::take(&mut self.tool_buf));
+            }
+            InkMode::Header => {}
+        }
+        self.mode = InkMode::Idle;
+        (reasoning, content)
+    }
+
+    fn finish(&mut self) -> String {
+        let mut out = String::new();
+        let rest = std::mem::take(&mut self.held);
+        match self.mode {
+            InkMode::Thinking => {
+                out.push_str(&rest);
+                out.push_str("</think>");
+            }
+            InkMode::Text | InkMode::Idle => out.push_str(&rest),
+            InkMode::ToolJson => {
+                self.tool_buf.push_str(&rest);
+                out.push_str(&std::mem::take(&mut self.tool_buf));
+            }
+            InkMode::Header => {}
+        }
+        self.mode = InkMode::Idle;
+        out
     }
 }
 
@@ -2571,6 +2925,163 @@ fn jinja_str(v: &Json) -> String {
         Json::Null => "None".into(),
         other => other.to_python_string(),
     }
+}
+
+/// `chat_prompt` for Inkling 2 (`inkling2_loop`), matching its GGUF Jinja template:
+/// - optional `<|message_system|>tool_declare<|content_xml|>[...]<|end_message|>`
+/// - `<|message_system|><|content_text|>Thinking effort level: <eff><|end_message|>` before the first non-system message
+/// - `<|message_{system,user,model,tool}|>[name]<|content_{text,thinking,invoke_tool_json}|>...<|end_message|>`
+/// - assistant turns terminated with `<|content_model_end_sampling|>`
+fn chat_prompt_inkling(body: &Json, think_default: bool) -> Result<String, String> {
+    let messages = body.get("messages").and_then(Json::as_array).ok_or("messages must be a list")?;
+    if messages.is_empty() {
+        return Err("messages is empty".into());
+    }
+    let effort_str = |body: &Json| -> Result<String, String> {
+        if let Some(eff) = body.get("reasoning_effort") {
+            let num = match eff {
+                Json::Str(s) => match s.trim() {
+                    "none" => 0.0,
+                    "minimal" => 0.1,
+                    "low" => 0.2,
+                    "medium" => 0.7,
+                    "high" => 0.9,
+                    "xhigh" | "max" => 0.99,
+                    other => return Err(format!("Unknown reasoning_effort: {other}")),
+                },
+                Json::Num(n) => *n,
+                Json::Null => if think_default { 0.9 } else { 0.0 },
+                _ => return Err("reasoning_effort must be a string or number".into()),
+            };
+            if !(0.0..=0.99).contains(&num) {
+                return Err("reasoning_effort must be in [0.0, 0.99]".into());
+            }
+            return Ok(if num == 0.0 { "0".into() } else { format!("{num}") });
+        }
+        let enabled = body
+            .get("chat_template_kwargs")
+            .and_then(|k| k.get("enable_thinking"))
+            .and_then(Json::as_bool)
+            .unwrap_or(think_default);
+        Ok(if enabled { "0.9".into() } else { "0".into() })
+    };
+    let eff = effort_str(body)?;
+    let emit_effort = |s: &mut String| {
+        s.push_str("<|message_system|><|content_text|>Thinking effort level: ");
+        s.push_str(&eff);
+        s.push_str("<|end_message|>");
+    };
+
+    let mut s = String::new();
+    let tools = request_tools(body);
+    if !tools.is_empty() {
+        let mut specs = Vec::with_capacity(tools.len());
+        for t in tools {
+            let f = t.get("function").unwrap_or(t);
+            let desc = f.get("description").and_then(Json::as_str).unwrap_or("");
+            let name = f.get("name").and_then(Json::as_str).unwrap_or("");
+            let params = f.get("parameters").cloned().unwrap_or_else(|| obj(Vec::new()));
+            let ty = t.get("type").and_then(Json::as_str).unwrap_or("function");
+            specs.push(obj(vec![
+                ("description", str(desc)),
+                ("name", str(name)),
+                ("parameters", params),
+                ("type", str(ty)),
+            ]));
+        }
+        s.push_str("<|message_system|>tool_declare<|content_xml|>");
+        s.push_str(&Json::Arr(specs).to_string());
+        s.push_str("<|end_message|>");
+    }
+
+    let last_query = messages
+        .iter()
+        .rposition(|m| m.get("role").and_then(Json::as_str) == Some("user") && !aside(m))
+        .unwrap_or(0);
+    let mut effort_emitted = false;
+    for (i, m) in messages.iter().enumerate() {
+        let role = match m.get("role").and_then(Json::as_str) {
+            Some("developer") => "system",
+            Some(r @ ("system" | "user" | "assistant" | "tool")) => r,
+            Some(other) => return Err(format!("unknown message role {other}")),
+            None => return Err("a message has no role".into()),
+        };
+        if !effort_emitted && role != "system" {
+            emit_effort(&mut s);
+            effort_emitted = true;
+        }
+        let mut header = match role {
+            "user" => "<|message_user|>",
+            "assistant" => "<|message_model|>",
+            "system" => "<|message_system|>",
+            _ => "<|message_tool|>",
+        }
+        .to_string();
+        if role == "tool" {
+            if let Some(name) = m.get("name").and_then(Json::as_str).filter(|n| !n.is_empty()) {
+                header.push_str(name);
+            } else if let Some(cid) = m.get("tool_call_id").and_then(Json::as_str).filter(|id| !id.is_empty()) {
+                'find: for prev in messages {
+                    if prev.get("role").and_then(Json::as_str) == Some("assistant") {
+                        for tc in prev.get("tool_calls").and_then(Json::as_array).unwrap_or(&[]) {
+                            if tc.get("id").and_then(Json::as_str) == Some(cid) {
+                                if let Some(name) = tc.get("function").and_then(|f| f.get("name")).and_then(Json::as_str) {
+                                    header.push_str(name);
+                                    break 'find;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if role == "assistant" {
+            if let Some(name) = m.get("name").and_then(Json::as_str).filter(|n| !n.is_empty()) {
+                header.push_str(name);
+            }
+        }
+        let raw_content = content_text(m.get("content"))?;
+        if role == "assistant" {
+            let (mut reasoning, mut content) = (String::new(), raw_content);
+            if let Some(r) = m.get("reasoning_content").and_then(Json::as_str) {
+                reasoning = r.to_string();
+            } else if let Some((before, after)) = content.split_once("</think>") {
+                reasoning = before.rsplit("<think>").next().unwrap_or("").to_string();
+                content = after.to_string();
+            }
+            let emit_reasoning = !reasoning.is_empty() && i > last_query;
+            if emit_reasoning {
+                s.push_str(&format!("{header}<|content_thinking|>{reasoning}<|end_message|>"));
+            }
+            let tool_calls = m.get("tool_calls").and_then(Json::as_array).unwrap_or(&[]);
+            if !content.is_empty() || (tool_calls.is_empty() && !emit_reasoning) {
+                s.push_str(&format!("{header}<|content_text|>{content}<|end_message|>"));
+            }
+            for tc in tool_calls {
+                let f = tc.get("function").unwrap_or(tc);
+                let name = f.get("name").and_then(Json::as_str).unwrap_or("");
+                let args = match f.get("arguments") {
+                    Some(Json::Str(a)) => Json::parse(a).unwrap_or_else(|_| obj(Vec::new())),
+                    Some(Json::Obj(o)) => Json::Obj(o.clone()),
+                    _ => obj(Vec::new()),
+                };
+                let args = match args {
+                    Json::Obj(mut fields) => {
+                        fields.sort_by(|a, b| a.0.cmp(&b.0));
+                        Json::Obj(fields)
+                    }
+                    other => other,
+                };
+                s.push_str(&format!("<|message_model|>{name}<|content_invoke_tool_json|>{{\"name\":{},\"args\":{}}}<|end_message|>", str(name).to_string(), args.to_string()));
+            }
+            s.push_str("<|content_model_end_sampling|>");
+        } else {
+            s.push_str(&format!("{header}<|content_text|>{raw_content}<|end_message|>"));
+        }
+    }
+    if !effort_emitted {
+        emit_effort(&mut s);
+    }
+    Ok(s)
 }
 
 /// `chat_prompt` for GLM-4 (GLM-4.7-Flash), as its template writes it: `[gMASK]<sop>`, then each message
@@ -3417,6 +3928,65 @@ mod think_split_tests {
             c += &(c2 + &c3);
             assert_eq!(r, "\nplan it\n", "cut {cut}");
             assert_eq!(c, "\n\nThe answer <b>.", "cut {cut}");
+        }
+    }
+
+    /// InklingStream::push_split separates thinking into reasoning_content and leaves content free of think tags
+    /// (while preserving literal `<think>` text inside `<|content_text|>`), regardless of chunk boundaries.
+    #[test]
+    fn inkling_split_cut_anywhere() {
+        let whole = "<|message_model|><|content_thinking|>step 1\nstep 2<|end_message|><|message_model|><|content_text|>Answer with literal <think> tag.<|end_message|><|content_model_end_sampling|>";
+        for cut in 1..whole.len() {
+            if !whole.is_char_boundary(cut) {
+                continue;
+            }
+            let mut s = super::InklingStream::default();
+            let (mut r, mut c) = s.push_split(&whole[..cut]);
+            let (r2, c2) = s.push_split(&whole[cut..]);
+            let (r3, c3) = s.finish_split();
+            r += &(r2 + &r3);
+            c += &(c2 + &c3);
+            assert_eq!(r, "step 1\nstep 2", "cut {cut}");
+            assert_eq!(c, "Answer with literal <think> tag.", "cut {cut}");
+        }
+    }
+
+    /// chat_prompt_inkling omits reasoning_content from assistant turns before the latest user message,
+    /// while preserving reasoning within the current turn (after the latest user message, e.g. tool rounds).
+    #[test]
+    fn inkling_prompt_drops_old_reasoning() {
+        let body = super::Json::parse(r#"{
+            "messages": [
+                {"role": "user", "content": "17 * 23?"},
+                {"role": "assistant", "content": "391", "reasoning_content": "OLD_SECRET_THOUGHT"},
+                {"role": "user", "content": "Add 9."},
+                {"role": "assistant", "content": "", "reasoning_content": "CURRENT_TURN_THOUGHT", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "calc", "arguments": "{\"x\":400}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "400"}
+            ]
+        }"#).unwrap();
+        let prompt = super::chat_prompt_inkling(&body, true).unwrap();
+        assert!(!prompt.contains("OLD_SECRET_THOUGHT"), "prior turn reasoning leaked into prompt: {prompt}");
+        assert!(prompt.contains("391"), "prior turn content missing: {prompt}");
+        assert!(prompt.contains("<|content_thinking|>CURRENT_TURN_THOUGHT<|end_message|>"), "current turn reasoning missing: {prompt}");
+    }
+
+    /// InklingStream never emits stray Inkling special tokens (e.g. <|end_message|>) in Idle mode.
+    #[test]
+    fn inkling_strips_stray_specials_in_idle() {
+        let whole = "stray text<|end_message|><|message_model|><|content_text|>clean<|end_message|><|end_message|>";
+        for cut in 1..whole.len() {
+            if !whole.is_char_boundary(cut) {
+                continue;
+            }
+            let mut s = super::InklingStream::default();
+            let (mut r, mut c) = s.push_split(&whole[..cut]);
+            let (r2, c2) = s.push_split(&whole[cut..]);
+            let (r3, c3) = s.finish_split();
+            r += &(r2 + &r3);
+            c += &(c2 + &c3);
+            assert!(r.is_empty(), "cut {cut}");
+            assert_eq!(c, "stray textclean", "cut {cut}");
+            assert!(!c.contains("<|"), "special token leaked at cut {cut}: {c}");
         }
     }
 }

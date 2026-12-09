@@ -102,6 +102,7 @@ struct Opts {
     temp: f32,
     top_k: usize,
     top_p: f32,
+    repeat_penalty: f32,
     seed: u64,
     ctx: Option<usize>, // None: the command's default (0 = fit to memory)
     system: Option<String>,
@@ -137,6 +138,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         temp: 0.7,
         top_k: 40,
         top_p: 0.9,
+        repeat_penalty: 1.0,
         seed,
         ctx: None,
         system: None,
@@ -168,6 +170,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "-t" | "--temp" => o.temp = num(val(a)?, a)? as f32,
             "--top-k" => o.top_k = num(val(a)?, a)? as usize,
             "--top-p" => o.top_p = num(val(a)?, a)? as f32,
+            "--repeat-penalty" => o.repeat_penalty = num(val(a)?, a)? as f32,
             "--seed" => o.seed = num(val(a)?, a)? as u64,
             "--ctx" => o.ctx = Some(num(val(a)?, a)? as usize),
             "--prompt-len" => o.prompt_len = num(val(a)?, a)? as usize,
@@ -437,10 +440,19 @@ fn tokenize(path: &PathBuf, text: &str) -> Result<(), String> {
 enum Backend<'a> {
     Cpu(Model<'a>, Session),
     Gpu(cuda::GpuModel, cuda::GpuSession),
+    InklingGpu(cuda::inkling_gpu::GpuInkling<'a>, Vec<f32>),
 }
 
 impl<'a> Backend<'a> {
     fn new(g: &'a Gguf, gpu: bool, ctx: usize) -> Result<Backend<'a>, String> {
+        if g.get("general.architecture").and_then(Value::as_str) == Some("inkling2_loop") {
+            if !gpu {
+                return Err("Inkling 2 requires --gpu (use inkling-gen for CPU)".into());
+            }
+            inkling::set_threads();
+            let m = cuda::inkling_gpu::GpuInkling::load(g, if ctx == 0 { 16384 } else { ctx })?;
+            return Ok(Backend::InklingGpu(m, Vec::new()));
+        }
         if gpu {
             let cfg = Config::from_gguf(g)?;
             let model = cuda::GpuModel::load(g, cfg)?;
@@ -458,6 +470,7 @@ impl<'a> Backend<'a> {
         match self {
             Backend::Cpu(..) => format!("CPU, {} threads", rayon::current_num_threads()),
             Backend::Gpu(m, _) => format!("GPU {}", m.device),
+            Backend::InklingGpu(m, _) => format!("GPU (inkling2_loop, {} GPU expert layers)", m.gpu_expert_layers.len()),
         }
     }
 
@@ -469,6 +482,10 @@ impl<'a> Backend<'a> {
         match self {
             Backend::Cpu(m, s) => m.prefill(ids, s),
             Backend::Gpu(m, s) => m.prefill(ids, s),
+            Backend::InklingGpu(m, logits) => {
+                *logits = m.prefill(ids)?;
+                Ok(())
+            }
         }
     }
 
@@ -476,6 +493,10 @@ impl<'a> Backend<'a> {
         match self {
             Backend::Cpu(m, s) => m.forward(id, s, true),
             Backend::Gpu(m, s) => m.forward_batch(&[id], s, true),
+            Backend::InklingGpu(m, logits) => {
+                *logits = m.step(id)?;
+                Ok(())
+            }
         }
     }
 
@@ -483,6 +504,7 @@ impl<'a> Backend<'a> {
         match self {
             Backend::Cpu(_, s) => &s.logits,
             Backend::Gpu(_, s) => &s.logits,
+            Backend::InklingGpu(_, logits) => logits,
         }
     }
 
@@ -490,6 +512,7 @@ impl<'a> Backend<'a> {
         match self {
             Backend::Cpu(_, s) => s.pos,
             Backend::Gpu(_, s) => s.pos,
+            Backend::InklingGpu(m, _) => m.pos,
         }
     }
 
@@ -497,6 +520,7 @@ impl<'a> Backend<'a> {
         match self {
             Backend::Cpu(_, s) => s.ctx,
             Backend::Gpu(_, s) => s.ctx,
+            Backend::InklingGpu(m, _) => m.ctx,
         }
     }
 
@@ -506,6 +530,11 @@ impl<'a> Backend<'a> {
             Backend::Gpu(_, s) => {
                 if let Err(e) = s.reset() {
                     eprintln!("[could not clear the DeltaNet state: {e}]");
+                }
+            }
+            Backend::InklingGpu(m, _) => {
+                if let Err(e) = m.reset() {
+                    eprintln!("[could not clear the Inkling state: {e}]");
                 }
             }
         }
@@ -520,6 +549,16 @@ impl<'a> Backend<'a> {
                 eprintln!("[could not go back to a DeltaNet snapshot: {e}]");
                 s.reset().map_or(s.pos, |_| 0)
             }),
+            Backend::InklingGpu(m, _) => {
+                if pos == m.pos {
+                    pos
+                } else {
+                    if let Err(e) = m.reset() {
+                        eprintln!("[could not clear the Inkling state: {e}]");
+                    }
+                    0
+                }
+            }
         }
     }
 
@@ -532,6 +571,7 @@ impl<'a> Backend<'a> {
                     eprintln!("[could not keep a DeltaNet snapshot: {e}]");
                 }
             }
+            Backend::InklingGpu(..) => {}
         }
     }
 }
@@ -617,6 +657,35 @@ fn load<'a>(g: &'a Gguf, gpu: bool, ctx: usize) -> Result<Engine<'a>, String> {
 /// leave free; on the CPU 4096.
 fn load_with_draft<'a>(g: &'a Gguf, gpu: bool, ctx: usize, draft: Option<&PathBuf>, draft_k: usize) -> Result<Engine<'a>, String> {
     let tok = Tokenizer::from_gguf(g)?;
+    if g.get("general.architecture").and_then(Value::as_str) == Some("inkling2_loop") {
+        if !gpu {
+            return Err("Inkling 2 requires --gpu (use inkling-gen for CPU)".into());
+        }
+        if draft.is_some() {
+            return Err("--draft is not supported with Inkling 2".into());
+        }
+        inkling::set_threads();
+        let ctx = if ctx == 0 { 16384 } else { ctx };
+        let m = cuda::inkling_gpu::GpuInkling::load(g, ctx)?;
+        let mut stop: Vec<u32> = tok.eos_id.into_iter().collect();
+        if let Some(id) = tok.token_id("<|content_model_end_sampling|>") {
+            if !stop.contains(&id) {
+                stop.push(id);
+            }
+        }
+        return Ok(Engine {
+            backend: Backend::InklingGpu(m, Vec::new()),
+            tok: Arc::new(tok),
+            stop,
+            draft: None,
+            hist: Vec::new(),
+            lookup: Default::default(),
+            pace: Default::default(),
+            openings: Vec::new(),
+            parked: Vec::new(),
+            clock: 0,
+        });
+    }
     // the models first, then their sessions, so that an automatic context knows what is left
     let mut main = if gpu { Some(cuda::GpuModel::load(g, Config::from_gguf(g)?)?) } else { None };
     if let Some(m) = main.as_mut() {
@@ -1358,6 +1427,8 @@ struct ChatFormat {
     mistral: bool,
     /// Llama 3's format (<|start_header_id|>role<|end_header_id|>, turns closed with <|eot_id|>)
     llama3: bool,
+    /// Inkling 2's format (<|message_user|><|content_text|>...<|end_message|>, ended with <|content_model_end_sampling|>)
+    inkling: bool,
     /// earlier replies keep their thinking unless a request says otherwise (Qwen3.8's preserve_thinking)
     keep_thinking: bool,
 }
@@ -1365,18 +1436,21 @@ struct ChatFormat {
 impl ChatFormat {
     fn detect(g: &Gguf) -> Result<ChatFormat, String> {
         let tpl = g.get("tokenizer.chat_template").and_then(Value::as_str).unwrap_or("");
+        if tpl.contains("<|message_user|>") && tpl.contains("<|content_text|>") {
+            return Ok(ChatFormat { default_system: None, thinking: true, glm: false, coder: false, mistral: false, llama3: false, inkling: true, keep_thinking: false });
+        }
         let glm = tpl.contains("[gMASK]") && tpl.contains("<|assistant|>");
         if glm {
-            return Ok(ChatFormat { default_system: None, thinking: tpl.contains("enable_thinking"), glm, coder: false, mistral: false, llama3: false, keep_thinking: false });
+            return Ok(ChatFormat { default_system: None, thinking: tpl.contains("enable_thinking"), glm, coder: false, mistral: false, llama3: false, inkling: false, keep_thinking: false });
         }
         if !tpl.contains("<|im_start|>") && tpl.contains("[INST]") {
-            return Ok(ChatFormat { default_system: None, thinking: false, glm: false, coder: false, mistral: true, llama3: false, keep_thinking: false });
+            return Ok(ChatFormat { default_system: None, thinking: false, glm: false, coder: false, mistral: true, llama3: false, inkling: false, keep_thinking: false });
         }
         if !tpl.contains("<|im_start|>") && tpl.contains("<|start_header_id|>") {
-            return Ok(ChatFormat { default_system: None, thinking: false, glm: false, coder: false, mistral: false, llama3: true, keep_thinking: false });
+            return Ok(ChatFormat { default_system: None, thinking: false, glm: false, coder: false, mistral: false, llama3: true, inkling: false, keep_thinking: false });
         }
         if !tpl.contains("<|im_start|>") {
-            return Err("this model's chat template is not ChatML, GLM's, Mistral's or Llama 3's; use --raw".into());
+            return Err("this model's chat template is not ChatML, GLM's, Mistral's, Llama 3's or Inkling 2's; use --raw".into());
         }
         // the template's built-in system prompt, if it has one: '<|im_start|>system\n…<|im_end|>'
         let default_system = tpl.find("<|im_start|>system").and_then(|i| {
@@ -1387,10 +1461,14 @@ impl ChatFormat {
             (!text.is_empty() && !text.contains("{{") && !text.contains("{%")).then(|| text.to_string())
         });
         let coder = tpl.contains("<function=") && tpl.contains("<parameter=");
-        Ok(ChatFormat { default_system, thinking: tpl.contains("enable_thinking"), glm, coder, mistral: false, llama3: false, keep_thinking: tpl.contains("preserve_thinking is undefined or preserve_thinking is true") })
+        Ok(ChatFormat { default_system, thinking: tpl.contains("enable_thinking"), glm, coder, mistral: false, llama3: false, inkling: false, keep_thinking: tpl.contains("preserve_thinking is undefined or preserve_thinking is true") })
     }
 
     fn first_turn(&self, system: Option<&str>, user: &str) -> String {
+        if self.inkling {
+            let sys = system.map(|s| format!("<|message_system|><|content_text|>{s}<|end_message|>")).unwrap_or_default();
+            return format!("{sys}<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>{}", self.next_turn(user));
+        }
         if self.mistral {
             return match system {
                 Some(sys) => format!("[INST]{sys}\n\n{user}[/INST]"),
@@ -1414,6 +1492,9 @@ impl ChatFormat {
     }
 
     fn next_turn(&self, user: &str) -> String {
+        if self.inkling {
+            return format!("<|message_user|><|content_text|>{user}<|end_message|>");
+        }
         if self.mistral {
             return format!("[INST]{user}[/INST]");
         }
@@ -1499,7 +1580,7 @@ fn chat(o: &Opts) -> Result<(), String> {
         let mut ids = Vec::new();
         if let Some(end) = pending_end.take().filter(|_| !fmt.glm) {
             ids.push(end);
-            if !fmt.mistral && !fmt.llama3 {
+            if !fmt.mistral && !fmt.llama3 && !fmt.inkling {
                 ids.extend(engine.tok.encode("\n"));
             }
         }
@@ -1517,7 +1598,7 @@ fn chat(o: &Opts) -> Result<(), String> {
             ids = engine.tok.encode(&fmt.first_turn(o.system.as_deref(), msg));
         }
         let st = engine.generate(&ids, o.max_new, &mut sampler, o.show_special)?;
-        pending_end = st.stopped_on.or_else(|| engine.tok.token_id(if fmt.mistral { "</s>" } else if fmt.llama3 { "<|eot_id|>" } else { "<|im_end|>" }));
+        pending_end = st.stopped_on.or_else(|| engine.tok.token_id(if fmt.mistral { "</s>" } else if fmt.llama3 { "<|eot_id|>" } else if fmt.inkling { "<|content_model_end_sampling|>" } else { "<|im_end|>" }));
         print_stats(&st);
     }
     Ok(())
