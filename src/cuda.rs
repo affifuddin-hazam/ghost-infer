@@ -5127,6 +5127,7 @@ api! {
     cuCtxSynchronize: fn() -> CuResult;
     cuStreamCreate: fn(*mut Ptr, u32) -> CuResult;
     cuStreamSynchronize: fn(Ptr) -> CuResult;
+    cuStreamQuery: fn(Ptr) -> CuResult;
     cuStreamDestroy_v2: fn(Ptr) -> CuResult;
     cuMemAllocHost_v2: fn(*mut *mut c_void, usize) -> CuResult;
     cuMemHostAlloc: fn(*mut *mut c_void, usize, u32) -> CuResult;
@@ -9656,10 +9657,14 @@ impl GpuModel {
     /// Whether one-token steps route on the GPU (moe_step_routed): experts routed by model::route (softmax, not
     /// deepseek's) among at most 256, at most 8 picked; every MoE layer's experts Q3_K with a Q4_K or Q5_K down
     /// (the _n kernels) and cacheable; the uncached ones computed on the CPU (not GPU-only). GHOST_INFER_NO_GPU_ROUTE=1
-    /// keeps the host's routing (moe_step_graphed).
+    /// keeps the host's routing (moe_step_graphed). GPUs older than sm_75 keep it too: on a Pascal card the router's
+    /// word never reached the host (ghost-infer#12), and the GPU route has only been run on sm_75 and newer.
     fn routed_ok(&self) -> bool {
         static OFF: OnceLock<bool> = OnceLock::new();
         if *OFF.get_or_init(|| std::env::var_os("GHOST_INFER_NO_GPU_ROUTE").is_some()) {
+            return false;
+        }
+        if api().map_or(true, |a| a.compute < (7, 5)) {
             return false;
         }
         let c = &self.cfg;
@@ -9814,7 +9819,13 @@ impl GpuModel {
         while back.get::<i32>(ROUTE_READY) == 0 {
             spins = spins.wrapping_add(1);
             if spins % 4096 == 0 && start.elapsed() > std::time::Duration::from_secs(20) {
-                return Err(format!("the GPU router of layer {l} did not answer"));
+                // what the stream says tells a failed kernel (an error) from work never started (still not ready)
+                let state = api().map_or_else(|e| e.clone(), |a| match unsafe { (a.f.cuStreamQuery)(self.k.stream) } {
+                    0 => "the stream is idle".to_string(),
+                    600 => "the stream is still busy or never started".to_string(),
+                    r => a.check(r, "stream").unwrap_err(),
+                });
+                return Err(format!("the GPU router of layer {l} did not answer ({state}); GHOST_INFER_NO_GPU_ROUTE=1 routes on the host instead"));
             }
             std::hint::spin_loop();
         }
