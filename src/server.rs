@@ -292,18 +292,44 @@ fn about_model(g: &crate::gguf::Gguf, id: &str) -> Json {
 }
 
 fn model_id(path: &Path) -> String {
-    path.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string()
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model");
+    // a split model is named for the whole: "Qwen4-35B-A3B-Q2_K-00001-of-00003" -> "Qwen4-35B-A3B-Q2_K"
+    match crate::gguf::split_parts(path) {
+        Some(_) => stem.rsplit_once("-of-").and_then(|(head, _)| head.rsplit_once('-')).map_or(stem, |(base, _)| base).to_string(),
+        None => stem.to_string(),
+    }
 }
 
-/// The GGUF files in the models folders, by name (a name found in an earlier folder wins).
+/// The models in the models folders, by name (a name found in an earlier folder wins): GGUF files in each folder,
+/// and split models in its subfolders (a download's own folder; other files there are the voice's and other
+/// programs' parts), a split model once (its first part, its parts' total size).
+/// Projectors and draft heads that sit beside a model (mmproj-*, mtp-*) are not models of their own.
 fn list_models(dirs: &[PathBuf]) -> Vec<(String, PathBuf, u64)> {
-    let mut found: Vec<_> = dirs
-        .iter()
-        .flat_map(|d| std::fs::read_dir(d).into_iter().flatten().flatten())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")))
-        .map(|p| (model_id(&p), std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0), p))
-        .map(|(id, size, p)| (id, p, size))
+    let ggufs = |d: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf"))).collect()
+    };
+    let mut files = Vec::new();
+    for d in dirs {
+        files.extend(ggufs(d));
+        for sub in std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
+            files.extend(ggufs(&sub).into_iter().filter(|p| crate::gguf::split_parts(p).is_some()));
+        }
+    }
+    let mut found: Vec<(String, PathBuf, u64)> = files
+        .into_iter()
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+            !name.starts_with("mmproj") && !name.starts_with("mtp-")
+        })
+        .filter_map(|p| match crate::gguf::split_parts(&p) {
+            // only the first part stands for a split model, and only with all its parts there
+            Some(parts) if parts[0] != p => None,
+            Some(parts) => {
+                let sizes: Option<Vec<u64>> = parts.iter().map(|q| std::fs::metadata(q).ok().map(|m| m.len())).collect();
+                sizes.map(|s| (model_id(&p), p, s.iter().sum()))
+            }
+            None => Some((model_id(&p), p.clone(), std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0))),
+        })
         .collect();
     let mut seen = std::collections::HashSet::new();
     found.retain(|m: &(String, PathBuf, u64)| seen.insert(m.0.clone()));

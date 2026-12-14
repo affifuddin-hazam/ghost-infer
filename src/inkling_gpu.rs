@@ -1135,7 +1135,7 @@ fn read_f32(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
     let t = g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
     let n = t.n_elements() as usize;
     let mut v = vec![0f32; n];
-    crate::quant::Matrix { data: &g.mmap[t.offset..t.offset + t.n_bytes], ty: t.ty, rows: 1, cols: n }.row_f32(0, &mut v);
+    crate::quant::Matrix { data: g.data(t), ty: t.ty, rows: 1, cols: n }.row_f32(0, &mut v);
     Ok(v)
 }
 
@@ -1348,6 +1348,8 @@ impl<'a> GpuInkling<'a> {
             expert_weights_scale: 1.0,
             delta: None,
             attn_gated: false,
+            hc: None,
+            ple: None,
         };
         let k = Arc::new(Kernels::compile_on(false, false)?);
         eprintln!("[vram free after kernels: {} MB]", free_vram()? >> 20);
@@ -1465,6 +1467,8 @@ impl<'a> GpuInkling<'a> {
             lora: None,
             hadamard: None,
             _fold_signs: Vec::new(),
+            hc_head: None,
+            ple_table: None,
             _weights: None,
         };
         let mut m = GpuInkling { cpu, c, mm, s, ik, layers, loops, tok_norm, output, output_norm, output_res_q, kv, conv, w, wb, nb: 1, hops, heat: Vec::new(), swaps: 0, hop: 0, steps: 0, ctx, pos: 0, gpu_expert_layers: Vec::new(), trace: None, prof: [0.0; 2], hostprof: [0.0; 4], prof_layer: vec![(0.0, 0); 24], sc: Default::default(), kprof: std::env::var_os("GHOST_INFER_INK_KPROF").map(|_| Default::default()), graphs: Vec::new(), graphs_b: Vec::new(), gmode: 0, seg: 0, kev: Default::default(), segtime: std::env::var_os("GHOST_INFER_INK_SEGTIME").map(|_| Vec::new()), counts: None };
@@ -1555,7 +1559,7 @@ impl<'a> GpuInkling<'a> {
             let mut bytes = 0;
             let file = std::fs::File::open(&g.path).map_err(|e| format!("cannot open {}: {e}", g.path.display()))?;
             for i in (0..self.c.n_layers).filter(|i| self.layers[*i].experts.as_ref().is_none_or(|e| e.resident.is_some())) {
-                bytes += self.cpu.own_experts(i, &file, g.mmap.as_ptr() as usize)?;
+                bytes += self.cpu.own_experts(i, &file, g.shards()[0].mmap.as_ptr() as usize)?;
             }
             eprintln!("[{} MB of CPU experts copied to RAM in {:.1} s]", bytes >> 20, t.elapsed().as_secs_f64());
         }

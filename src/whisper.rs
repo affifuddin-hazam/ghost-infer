@@ -60,7 +60,7 @@ impl Whisper {
             let t = g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
             let n = t.n_elements() as usize;
             let mut v = vec![0f32; n];
-            Matrix { data: &g.mmap[t.offset..t.offset + t.n_bytes], ty: t.ty, rows: 1, cols: n }.row_f32(0, &mut v);
+            Matrix { data: g.data(t), ty: t.ty, rows: 1, cols: n }.row_f32(0, &mut v);
             Ok(v)
         };
         // the periodic Hann window and the DFT's rotations, worked out once
@@ -134,7 +134,7 @@ impl Whisper {
 
     /// Decoder input rows for `tokens` at positions `from..`: each token's embedding plus its position's.
     fn rows(&self, tokens: &[u32], from: usize) -> Vec<f32> {
-        let m = Matrix { data: &self.g.mmap[self.embd.offset..self.embd.offset + self.embd.n_bytes], ty: self.embd.ty, cols: self.dim, rows: self.embd.dims[1] as usize };
+        let m = Matrix { data: self.g.data(&self.embd), ty: self.embd.ty, cols: self.dim, rows: self.embd.dims[1] as usize };
         let mut rows = vec![0f32; tokens.len() * self.dim];
         for (i, (&t, row)) in tokens.iter().zip(rows.chunks_exact_mut(self.dim)).enumerate() {
             m.row_f32(t as usize, row);

@@ -51,6 +51,9 @@ pub struct Config {
     /// qwen3next: every query head's projection has a gate beside it ([q | gate] per head), and each head's
     /// attention output is scaled by sigmoid(gate).
     pub attn_gated: bool,
+    /// qwen4exp: hyper-connections in place of the norms (see qwen4.rs), and its n-gram table layer
+    pub hc: Option<crate::qwen4::Hc>,
+    pub ple: Option<crate::qwen4::Ple>,
 }
 
 /// Gated DeltaNet sizes (qwen3next, qwen35moe). Each layer keeps a `head` x `head` state per value head
@@ -70,6 +73,8 @@ pub struct Delta {
     /// beta and alpha come from two tensors in value head order; qwen3next: value heads grouped by key head,
     /// and one ssm_ba grouped the same way
     pub tiled: bool,
+    /// qwen4exp: the output norm's gate is sigmoid(z), not silu(z)
+    pub gate_sigmoid: bool,
 }
 
 impl Delta {
@@ -132,7 +137,7 @@ pub struct Mla {
     pub v_head: usize,
 }
 
-pub const SUPPORTED_ARCHS: [&str; 7] = ["llama", "qwen3", "qwen3moe", "deepseek2", "qwen3next", "qwen35", "qwen35moe"];
+pub const SUPPORTED_ARCHS: [&str; 8] = ["llama", "qwen3", "qwen3moe", "deepseek2", "qwen3next", "qwen35", "qwen35moe", "qwen4exp"];
 
 impl Config {
     pub fn from_gguf(g: &Gguf) -> Result<Config, String> {
@@ -171,7 +176,9 @@ impl Config {
         // Qwen3.5 / 3.6 are Qwen3-Next's design with the value heads reordered (see Delta::tiled); for text,
         // their multi-section RoPE is Qwen3-Next's partial RoPE (every section reads the same position)
         // ("qwen35" is the dense one: the same layers with a plain feed-forward)
-        let qwen35 = arch == "qwen35" || arch == "qwen35moe";
+        // Qwen4 ("qwen4exp") has Qwen3.5's layers, its fused tensors split at load (see qwen4.rs)
+        let qwen4 = arch == "qwen4exp";
+        let qwen35 = arch == "qwen35" || arch == "qwen35moe" || qwen4;
         let next = arch == "qwen3next" || qwen35;
         let delta = if next {
             let d = Delta {
@@ -181,6 +188,7 @@ impl Config {
                 conv: need("ssm.conv_kernel")?,
                 every: u("full_attention_interval").unwrap_or(4),
                 tiled: qwen35,
+                gate_sigmoid: qwen4,
             };
             if need("ssm.inner_size")? != d.value_dim() || d.v_heads % d.k_heads != 0 || d.conv < 2 {
                 return Err(format!("this {arch} file's DeltaNet sizes do not fit together"));
@@ -201,10 +209,11 @@ impl Config {
             ffn_dim: u("feed_forward_length").or_else(|| u("expert_shared_feed_forward_length")).ok_or(format!("missing {arch}.feed_forward_length"))?,
             // not every GGUF has <arch>.vocab_size; the embedding table always says
             vocab,
-            max_ctx: need("context_length")?,
+            // Qwen4's sparse attention is dense up to its token budget, and only that is implemented
+            max_ctx: if qwen4 { need("context_length")?.min(u("attention.indexer.top_k").unwrap_or(2048)) } else { need("context_length")? },
             rope_dim: u("rope.dimension_count").unwrap_or(head_dim),
             rope_base: f("rope.freq_base").unwrap_or(10_000.0),
-            rope_neox: arch.starts_with("qwen3"),
+            rope_neox: arch.starts_with("qwen3") || qwen4,
             rope_freqs: match g.tensor("rope_freqs.weight") {
                 Some(_) => Some(vector(g, "rope_freqs.weight")?),
                 None => None,
@@ -225,7 +234,17 @@ impl Config {
             expert_weights_scale: f("expert_weights_scale").unwrap_or(1.0),
             delta,
             attn_gated: next,
+            hc: None,
+            ple: None,
         };
+        let mut cfg = cfg;
+        if qwen4 {
+            let (hc, ple) = crate::qwen4::config(g, &arch, cfg.n_layers)?;
+            if ple.as_ref().is_some_and(|p| !cfg.recurrent(p.layer)) {
+                return Err("the PLE layer is not a DeltaNet layer".into());
+            }
+            (cfg.hc, cfg.ple) = (Some(hc), ple);
+        }
         if cfg.rope_freqs.as_ref().is_some_and(|f| f.len() != cfg.rope_dim / 2) {
             return Err(format!("rope_freqs holds {} values, not one per rotated pair ({})", cfg.rope_freqs.as_ref().unwrap().len(), cfg.rope_dim / 2));
         }
@@ -288,6 +307,9 @@ struct Layer<'a> {
     ffn: Ffn<'a>,
     /// a LoRA adapter's pairs for this layer (Model::attach_lora); empty: the weights as they are
     lora: crate::lora::LayerLora,
+    /// qwen4exp: the mixers before the attention and the feed-forward (its norms are empty), and the PLE layer's weights
+    hc: Option<[crate::qwen4::HcMix<'a>; 2]>,
+    ple: Option<crate::qwen4::PleLayer<'a>>,
 }
 
 /// A Gated DeltaNet layer's weights (see `Delta`).
@@ -312,10 +334,27 @@ pub struct DeltaLayer<'a> {
 impl<'a> DeltaLayer<'a> {
     fn load(g: &'a Gguf, l: usize, d: &Delta) -> Result<DeltaLayer<'a>, String> {
         let p = |s: &str| format!("blk.{l}.{s}");
+        // Qwen4 keeps [qkv | z] and [beta | alpha] fused; their rows are the separate tensors'
+        let (wqkv, wz) = match g.tensor(&p("attn_qkv_gate.weight")) {
+            Some(_) => {
+                let m = matrix(g, &p("attn_qkv_gate.weight"))?;
+                if m.rows != d.conv_dim() + d.value_dim() {
+                    return Err(format!("layer {l}: attn_qkv_gate has {} rows, not {}", m.rows, d.conv_dim() + d.value_dim()));
+                }
+                (row_range(m, 0, d.conv_dim()), row_range(m, d.conv_dim(), m.rows))
+            }
+            None => (matrix(g, &p("attn_qkv.weight"))?, matrix(g, &p("attn_gate.weight"))?),
+        };
         let layer = DeltaLayer {
-            wqkv: matrix(g, &p("attn_qkv.weight"))?,
-            wz: matrix(g, &p("attn_gate.weight"))?,
-            wba: if d.tiled {
+            wqkv,
+            wz,
+            wba: if g.tensor(&p("ssm_beta_alpha.weight")).is_some() {
+                let m = matrix(g, &p("ssm_beta_alpha.weight"))?;
+                if !d.tiled || m.rows != 2 * d.v_heads {
+                    return Err(format!("layer {l}: ssm_beta_alpha does not hold beta and alpha of {} value heads", d.v_heads));
+                }
+                vec![row_range(m, 0, d.v_heads), row_range(m, d.v_heads, 2 * d.v_heads)]
+            } else if d.tiled {
                 vec![matrix(g, &p("ssm_beta.weight"))?, matrix(g, &p("ssm_alpha.weight"))?]
             } else {
                 vec![matrix(g, &p("ssm_ba.weight"))?]
@@ -375,6 +414,9 @@ pub struct Model<'a> {
     layers: Vec<Layer<'a>>,
     output_norm: Vec<f32>,
     output: Matrix<'a>,
+    /// qwen4exp: the head's mixer (in place of output_norm), and the n-gram table
+    hc_head: Option<crate::qwen4::HcMix<'a>>,
+    ple_table: Option<Matrix<'a>>,
     /// Hadamard-folded weights (prism.hadamard, the Ternary Bonsai files): whose inputs get the transform
     fold: Option<Folding>,
 }
@@ -480,7 +522,7 @@ fn matrix<'g>(g: &'g Gguf, name: &str) -> Result<Matrix<'g>, String> {
     if t.dims.len() != 2 {
         return Err(format!("tensor {name} is not 2-D"));
     }
-    Ok(Matrix { data: &g.mmap[t.offset..t.offset + t.n_bytes], ty: t.ty, cols: t.dims[0] as usize, rows: t.dims[1] as usize })
+    Ok(Matrix { data: g.data(t), ty: t.ty, cols: t.dims[0] as usize, rows: t.dims[1] as usize })
 }
 
 /// A 3-D expert tensor (cols x rows x experts, every expert's matrix stored whole) as one matrix per expert.
@@ -492,7 +534,7 @@ fn expert_matrices<'g>(g: &'g Gguf, name: &str) -> Result<Vec<Matrix<'g>>, Strin
     let [cols, rows, n] = t.dims[..] else { return Err(format!("tensor {name} is not 3-D")) };
     let (cols, rows, n) = (cols as usize, rows as usize, n as usize);
     let bytes = t.n_bytes / n;
-    Ok((0..n).map(|e| Matrix { data: &g.mmap[t.offset + e * bytes..t.offset + (e + 1) * bytes], ty: t.ty, rows, cols }).collect())
+    Ok((0..n).map(|e| Matrix { data: &g.data(t)[e * bytes..(e + 1) * bytes], ty: t.ty, rows, cols }).collect())
 }
 
 /// Every layer's experts (none for a dense model; empty for deepseek2's dense lead layers), for the CPU
@@ -572,6 +614,20 @@ pub fn moe_route_deepseek(c: &Config, router: &[f32], bias: Option<&[f32]>, xb: 
     }
 }
 
+pub(crate) fn matrix_of<'g>(g: &'g Gguf, name: &str) -> Result<Matrix<'g>, String> {
+    matrix(g, name)
+}
+
+pub(crate) fn vector_of(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
+    vector(g, name)
+}
+
+/// Rows `from..to` of a matrix (whole rows are stored one after another).
+fn row_range<'g>(m: Matrix<'g>, from: usize, to: usize) -> Matrix<'g> {
+    let rb = m.data.len() / m.rows;
+    Matrix { data: &m.data[from * rb..to * rb], ty: m.ty, rows: to - from, cols: m.cols }
+}
+
 fn vector(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
     let t = tensor(g, name)?;
     if t.ty.block().is_none() {
@@ -579,7 +635,7 @@ fn vector(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
     }
     let n = t.n_elements() as usize;
     let mut out = vec![0f32; n];
-    let m = Matrix { data: &g.mmap[t.offset..t.offset + t.n_bytes], ty: t.ty, rows: 1, cols: n };
+    let m = Matrix { data: g.data(t), ty: t.ty, rows: 1, cols: n };
     m.row_f32(0, &mut out);
     Ok(out)
 }
@@ -630,9 +686,19 @@ impl<'a> Model<'a> {
                 },
             };
             let wo = matrix(g, &p(if cfg.recurrent(i) { "ssm_out" } else { "attn_output" }))?;
+            if let Some(hc) = cfg.hc.as_ref() {
+                let b = |s: &str| format!("blk.{i}.{s}.weight");
+                let mix = |w: &str| crate::qwen4::HcMix::load(g, &b(&format!("hc_{w}_norm")), &b(&format!("hc_{w}_down_inject")), &b(&format!("hc_{w}_up")), true, hc, cfg.dim);
+                let ple = match cfg.ple.as_ref().filter(|pl| pl.layer == i) {
+                    Some(pl) => Some(crate::qwen4::PleLayer::load(g, i, pl, hc, cfg.dim)?),
+                    None => None,
+                };
+                layers.push(Layer { attn_norm: Vec::new(), attn, wo, ffn_norm: Vec::new(), ffn, lora: Default::default(), hc: Some([mix("attn")?, mix("ffn")?]), ple });
+                continue;
+            }
             // qwen3next names the norm before the feed-forward after the attention it follows
             let ffn_norm = if g.tensor(&p("ffn_norm")).is_some() { vector(g, &p("ffn_norm"))? } else { vector(g, &p("post_attention_norm"))? };
-            layers.push(Layer { attn_norm: vector(g, &p("attn_norm"))?, attn, wo, ffn_norm, ffn, lora: Default::default() });
+            layers.push(Layer { attn_norm: vector(g, &p("attn_norm"))?, attn, wo, ffn_norm, ffn, lora: Default::default(), hc: None, ple: None });
         }
         // small models tie the output projection to the embedding table
         let output = if g.tensor("output.weight").is_some() { matrix(g, "output.weight")? } else { token_embd };
@@ -640,7 +706,25 @@ impl<'a> Model<'a> {
             Some(h) => Some(Folding::new(g, &cfg, h)?),
             None => None,
         };
-        Ok(Model { output_norm: vector(g, "output_norm.weight")?, cfg, token_embd, layers, output, fold })
+        let (output_norm, hc_head, ple_table) = match cfg.hc.as_ref() {
+            Some(hc) => {
+                let head = crate::qwen4::HcMix::load(g, "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", false, hc, cfg.dim)?;
+                let table = match cfg.ple.as_ref() {
+                    Some(pl) => {
+                        let t = matrix(g, "per_layer_token_embd.weight")?;
+                        let need = (0..pl.heads()).map(|h| pl.offsets[h] + pl.vocab[h]).max().unwrap_or(0) as usize;
+                        if t.cols != pl.head_dim || t.rows < need {
+                            return Err(format!("per_layer_token_embd is {} x {}, the PLE heads need {} x {need}", t.cols, t.rows, pl.head_dim));
+                        }
+                        Some(t)
+                    }
+                    None => None,
+                };
+                (Vec::new(), Some(head), table)
+            }
+            None => (vector(g, "output_norm.weight")?, None, None),
+        };
+        Ok(Model { output_norm, cfg, token_embd, layers, output, hc_head, ple_table, fold })
     }
 
     /// Adds a LoRA adapter on top of the weights (see crate::lora). Grouped-query attention and dense
@@ -725,6 +809,11 @@ pub struct Session {
     head_out: Vec<f32>,
     pub logits: Vec<f32>,
     rope_inv_freq: Vec<f32>,
+    /// qwen4exp: the residual streams (n x hc x dim; s.x then holds each block's output), the scatter weights'
+    /// logits of the last mixer, and the mixers' scratch
+    xhc: Vec<f32>,
+    hc_inj: Vec<f32>,
+    hcs: crate::qwen4::HcScratch,
 }
 
 impl Session {
@@ -737,7 +826,8 @@ impl Session {
             ctx,
             k_cache: vec![0.0; cfg.n_attn_layers() * ctx * cfg.k_row()],
             v_cache: vec![0.0; cfg.n_attn_layers() * ctx * cfg.v_row()],
-            conv_state: vec![0.0; cfg.delta.map_or(0, |d| deltas * d.conv_len())],
+            // (Qwen4's PLE state after the DeltaNet ones: snapshots and truncation keep it along with them)
+            conv_state: vec![0.0; cfg.delta.map_or(0, |d| deltas * d.conv_len()) + cfg.ple.as_ref().map_or(0, |p| p.state_len(cfg.hc.map_or(0, |h| h.count) * cfg.dim))],
             ssm_state: vec![0.0; cfg.delta.map_or(0, |d| deltas * d.state_len())],
             snaps: Vec::new(),
             dqkv: Vec::new(),
@@ -766,6 +856,9 @@ impl Session {
             head_out: Vec::new(),
             logits: vec![0.0; cfg.vocab],
             rope_inv_freq: (0..half).map(|i| cfg.rope_base.powf(-(2.0 * i as f32) / cfg.rope_dim as f32) / cfg.rope_freqs.as_ref().map_or(1.0, |f| f[i])).collect(),
+            xhc: Vec::new(),
+            hc_inj: Vec::new(),
+            hcs: Default::default(),
         }
     }
 
@@ -823,7 +916,7 @@ impl Session {
     fn size_for(&mut self, cfg: &Config, n: usize) {
         let (kd, vd, _) = cfg.att_dims();
         let m = cfg.mla.unwrap_or(Mla { q_lora: 0, kv_lora: 0, nope: 0, v_head: 0 });
-        let d = cfg.delta.unwrap_or(Delta { k_heads: 0, v_heads: 0, head: 0, conv: 0, every: 1, tiled: false });
+        let d = cfg.delta.unwrap_or(Delta { k_heads: 0, v_heads: 0, head: 0, conv: 0, every: 1, tiled: false, gate_sigmoid: false });
         for (buf, width) in [
             (&mut self.x, cfg.dim),
             (&mut self.xb, cfg.dim),
@@ -841,6 +934,8 @@ impl Session {
             (&mut self.lat, m.q_lora),
             (&mut self.qa, if cfg.mla.is_some() { cfg.n_heads * kd } else { 0 }),
             (&mut self.heads, cfg.n_heads * m.v_head),
+            (&mut self.xhc, cfg.hc.map_or(0, |h| h.count * cfg.dim)),
+            (&mut self.hc_inj, cfg.hc.map_or(0, |h| h.count)),
         ] {
             buf.resize(n * width, 0.0);
         }
@@ -992,15 +1087,37 @@ impl Model<'_> {
                 f.h.inverse(&mut s.x[..n * dim], dim);
             }
         });
+        // Qwen4: every stream starts as the embedding; s.x is then each block's output (see qwen4.rs)
+        let hc = c.hc;
+        let wide = hc.map_or(0, |h| h.count * dim);
+        if let Some(h) = hc {
+            for b in 0..n {
+                for st in 0..h.count {
+                    let at = b * wide + st * dim;
+                    s.xhc[at..at + dim].copy_from_slice(&s.x[b * dim..(b + 1) * dim]);
+                }
+            }
+        }
 
         for (l, layer) in self.layers.iter().enumerate() {
             let lf = self.fold.as_ref().map_or(LayerFold::default(), |f| f.layers[l]);
             // --- attention ---
-            profile::time(1, || {
-                rms_norm_rows(&mut s.xb, &s.x, &layer.attn_norm, c.norm_eps);
-                s.xq.quantize(&s.xb, dim);
-                if lf.attn_in {
-                    fold_input(&self.fold.as_ref().unwrap().h, &s.xb, dim, None, &mut s.hx, &mut s.hxq);
+            profile::time(1, || match (&layer.hc, hc) {
+                (Some(mix), Some(h)) => {
+                    if let (Some(pl), Some(pc), Some(table)) = (&layer.ple, c.ple.as_ref(), self.ple_table.as_ref()) {
+                        let at = c.delta.map_or(0, |d| (c.n_layers - c.n_attn_layers()) * d.conv_len());
+                        pl.apply(table, pc, &mut s.xhc[..n * wide], tokens, &mut s.conv_state[at..], &h, dim, c.norm_eps, &mut s.hcs);
+                    }
+                    mix[0].mix(&s.xhc, n, &h, dim, c.norm_eps, &mut s.xb, &mut s.hc_inj, &mut s.hcs);
+                    s.xq.quantize(&s.xb, dim);
+                    s.x[..n * dim].fill(0.0);
+                }
+                _ => {
+                    rms_norm_rows(&mut s.xb, &s.x, &layer.attn_norm, c.norm_eps);
+                    s.xq.quantize(&s.xb, dim);
+                    if lf.attn_in {
+                        fold_input(&self.fold.as_ref().unwrap().h, &s.xb, dim, None, &mut s.hx, &mut s.hxq);
+                    }
                 }
             });
             let (k_base, v_base) = (c.slot(l) * s.ctx * c.k_row(), c.slot(l) * s.ctx * c.v_row());
@@ -1102,12 +1219,21 @@ impl Model<'_> {
             });
 
             // --- feed-forward (SwiGLU) ---
-            profile::time(1, || {
-                rms_norm_rows(&mut s.xb, &s.x, &layer.ffn_norm, c.norm_eps);
-                if lf.ffn_in {
-                    fold_input(&self.fold.as_ref().unwrap().h, &s.xb, dim, None, &mut s.hx, &mut s.hxq);
-                } else {
+            profile::time(1, || match (&layer.hc, hc) {
+                (Some(mix), Some(h)) => {
+                    // the attention's output into the streams, then the feed-forward's input from them
+                    crate::qwen4::combine(&mut s.xhc, &s.x, &s.hc_inj, n, &h, dim);
+                    mix[1].mix(&s.xhc, n, &h, dim, c.norm_eps, &mut s.xb, &mut s.hc_inj, &mut s.hcs);
                     s.xq.quantize(&s.xb, dim);
+                    s.x[..n * dim].fill(0.0);
+                }
+                _ => {
+                    rms_norm_rows(&mut s.xb, &s.x, &layer.ffn_norm, c.norm_eps);
+                    if lf.ffn_in {
+                        fold_input(&self.fold.as_ref().unwrap().h, &s.xb, dim, None, &mut s.hx, &mut s.hxq);
+                    } else {
+                        s.xq.quantize(&s.xb, dim);
+                    }
                 }
             });
             profile::time(6, || match &layer.ffn {
@@ -1168,13 +1294,23 @@ impl Model<'_> {
                     }
                 }
             });
+            // Qwen4: the feed-forward's output into the streams
+            if let (Some(_), Some(h)) = (&layer.hc, hc) {
+                crate::qwen4::combine(&mut s.xhc, &s.x, &s.hc_inj, n, &h, dim);
+            }
         }
 
         if want_logits {
             profile::time(7, || {
-                let last = &s.x[(n - 1) * dim..n * dim];
                 let mut normed = vec![0f32; dim];
-                rms_norm_rows(&mut normed, last, &self.output_norm, c.norm_eps);
+                match (&self.hc_head, hc) {
+                    // Qwen4: the head's mixer over the last token's streams is the output norm
+                    (Some(head), Some(h)) => {
+                        let mut none = vec![0f32; h.count];
+                        head.mix(&s.xhc[(n - 1) * wide..n * wide], 1, &h, dim, c.norm_eps, &mut normed, &mut none, &mut s.hcs);
+                    }
+                    _ => rms_norm_rows(&mut normed, &s.x[(n - 1) * dim..n * dim], &self.output_norm, c.norm_eps),
+                }
                 match self.fold.as_ref().filter(|f| f.output) {
                     Some(f) => {
                         fold_input(&f.h, &normed, dim, None, &mut s.hx, &mut s.hxq);
@@ -1306,10 +1442,11 @@ impl Model<'_> {
                     }
                     *ov = dot_f32(col, qh);
                 }
-                // gated RMSNorm: norm(o) * w * silu(z)
+                // gated RMSNorm: norm(o) * w * silu(z) (Qwen4: * sigmoid(z))
                 let inv = 1.0 / (dot_f32(o, o) / hk as f32 + eps).sqrt();
+                let sig = dc.gate_sigmoid;
                 for ((ov, w), zv) in o.iter_mut().zip(&d.norm).zip(&z[h * hk..(h + 1) * hk]) {
-                    *ov *= inv * w * zv / (1.0 + (-zv).exp());
+                    *ov *= inv * w * if sig { 1.0 } else { *zv } / (1.0 + (-zv).exp());
                 }
             });
         }

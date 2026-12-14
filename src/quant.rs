@@ -89,6 +89,11 @@ pub struct QuantizedBatch {
 }
 
 impl QuantizedBatch {
+    /// The int8 values, the scale of each 32 and the sum of each 32's values (as the GPU kernels take them).
+    pub fn parts(&self) -> (&[i8], &[f32], &[i32]) {
+        (&self.quants, &self.scales, &self.sums)
+    }
+
     pub fn quantize(&mut self, x: &[f32], cols: usize) {
         assert!(cols % QK8_0 == 0, "row length {cols} is not a multiple of {QK8_0}");
         self.n = x.len() / cols;
@@ -293,6 +298,7 @@ mod kernels {
 
     // ---- K-quants: 256-value super-blocks; activation blocks of 32 line up with their sub-blocks ----
 
+    pub const Q2K_BYTES: usize = 84; // 16 bytes of 4-bit scale | 4-bit min, 64 bytes of 2-bit values, f16 d, f16 dmin
     pub const Q3K_BYTES: usize = 110; // 32 bytes high bits, 64 bytes low 2-bit pairs, 12 bytes of 6-bit scales, f16 d
     pub const Q4K_BYTES: usize = 144; // f16 d, f16 dmin, 12 bytes of 6-bit scales/mins, 128 bytes of nibbles
     pub const Q5K_BYTES: usize = 176; // f16 d, f16 dmin, 12 bytes of 6-bit scales/mins, 32 bytes high bits, 128 bytes of nibbles
@@ -369,6 +375,58 @@ mod kernels {
                 }
             }
         }
+    }
+
+    /// Q2_K (ggml's dequantize_row_q2_K): per 128 values, 32 bytes hold four 2-bit planes; plane j (shift 2j) gives
+    /// values 32j..32j+31, the first 16 from bytes 0..16 and the next 16 from bytes 16..32, each 16 with its own
+    /// scale byte (low nibble: scale, high: min): value = d * scale * q - dmin * min.
+    pub fn dequant_q2k(row: &[u8], out: &mut [f32]) {
+        for (blk, y) in row.chunks_exact(Q2K_BYTES).zip(out.chunks_exact_mut(256)) {
+            let (sc, qs) = (&blk[..16], &blk[16..80]);
+            let (d, dmin) = (read_f16(&blk[80..]), read_f16(&blk[82..]));
+            for n in 0..2 {
+                let q = &qs[32 * n..32 * n + 32];
+                for j in 0..4 {
+                    for h in 0..2 {
+                        let s = sc[8 * n + 2 * j + h];
+                        let (dl, ml) = (d * (s & 0x0f) as f32, dmin * (s >> 4) as f32);
+                        for l in 0..16 {
+                            y[128 * n + 32 * j + 16 * h + l] = dl * ((q[16 * h + l] >> (2 * j)) & 3) as f32 - ml;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn q2k_row_scalar<const N: usize>(w: &[u8], xs: [super::XRow; N]) -> [f32; N] {
+        let mut out = [0f32; N];
+        for (sb, blk) in w.chunks_exact(Q2K_BYTES).enumerate() {
+            let (sc, qs) = (&blk[..16], &blk[16..80]);
+            let (d, dmin) = (read_f16(&blk[80..]), read_f16(&blk[82..]));
+            for n in 0..2 {
+                let q = &qs[32 * n..32 * n + 32];
+                for j in 0..4 {
+                    // activation block of 32: values 128n + 32j .. +32, two sub-blocks of 16
+                    let xb = sb * 8 + 4 * n + j;
+                    let (s0, s1) = (sc[8 * n + 2 * j], sc[8 * n + 2 * j + 1]);
+                    for (o, x) in out.iter_mut().zip(xs.iter()) {
+                        let xq = &x.q[xb * QK8_0..(xb + 1) * QK8_0];
+                        let (mut a, mut b, mut sa, mut sbs) = (0i32, 0i32, 0i32, 0i32);
+                        for l in 0..16 {
+                            a += ((q[l] >> (2 * j)) & 3) as i32 * xq[l] as i32;
+                            b += ((q[16 + l] >> (2 * j)) & 3) as i32 * xq[16 + l] as i32;
+                            sa += xq[l] as i32;
+                            sbs += xq[16 + l] as i32;
+                        }
+                        let dots = (s0 & 0x0f) as f32 * a as f32 + (s1 & 0x0f) as f32 * b as f32;
+                        let mins = (s0 >> 4) as f32 * sa as f32 + (s1 >> 4) as f32 * sbs as f32;
+                        *o += x.d[xb] * (d * dots - dmin * mins);
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn q3k_row_scalar<const N: usize>(w: &[u8], xs: [super::XRow; N]) -> [f32; N] {
@@ -640,6 +698,46 @@ mod kernels {
         out
     }
 
+    /// Q2_K with AVX2: per 32 activations, the 2-bit values (unsigned, as maddubs wants) against them with the two
+    /// 16-value scales by 16-bit lane, and the two mins against the activations' sums the same way.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn q2k_row_avx2<const N: usize>(w: &[u8], xs: [super::XRow; N]) -> [f32; N] {
+        use std::arch::x86_64::*;
+        let m3 = _mm256_set1_epi8(3);
+        let ones = _mm256_set1_epi8(1);
+        let mut acc = [[_mm256_setzero_ps(); 2]; N];
+        let mut mins = [_mm256_setzero_ps(); N];
+        for (sb, blk) in w.chunks_exact(Q2K_BYTES).enumerate() {
+            _mm_prefetch::<_MM_HINT_T0>(blk.as_ptr().wrapping_add(2 * Q2K_BYTES) as *const i8);
+            let (d, dmin) = (read_f16(&blk[80..]), read_f16(&blk[82..]));
+            let sc = &blk[..16];
+            for n in 0..2 {
+                let q = unsafe { _mm256_loadu_si256(blk.as_ptr().add(16 + 32 * n) as *const __m256i) };
+                for j in 0..4 {
+                    let lo = _mm256_and_si256(_mm256_srl_epi16(q, _mm_cvtsi32_si128(2 * j as i32)), m3);
+                    let (s0, s1) = (sc[8 * n + 2 * j], sc[8 * n + 2 * j + 1]);
+                    let s16 = _mm256_set_m128i(_mm_set1_epi16((s1 & 0x0f) as i16), _mm_set1_epi16((s0 & 0x0f) as i16));
+                    let m16 = _mm256_set_m128i(_mm_set1_epi16((s1 >> 4) as i16), _mm_set1_epi16((s0 >> 4) as i16));
+                    let xb = sb * 8 + 4 * n + j;
+                    for ((a, mn), x) in acc.iter_mut().zip(mins.iter_mut()).zip(xs.iter()) {
+                        let xv = unsafe { _mm256_loadu_si256(x.q.as_ptr().add(xb * QK8_0) as *const __m256i) };
+                        let dx = x.d[xb];
+                        let p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(lo, xv), s16);
+                        let m32 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones, xv), m16);
+                        a[j & 1] = _mm256_fmadd_ps(_mm256_set1_ps(dx * d), _mm256_cvtepi32_ps(p32), a[j & 1]);
+                        *mn = _mm256_fmadd_ps(_mm256_set1_ps(dx * dmin), _mm256_cvtepi32_ps(m32), *mn);
+                    }
+                }
+            }
+        }
+        let mut out = [0f32; N];
+        for ((o, a), mn) in out.iter_mut().zip(acc).zip(mins) {
+            *o = unsafe { hsum(_mm256_add_ps(a[0], a[1])) - hsum(mn) };
+        }
+        out
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn q5k_row_avx2<const N: usize>(w: &[u8], xs: [super::XRow; N]) -> [f32; N] {
@@ -687,6 +785,8 @@ mod kernels {
     pub fn kq_row<const N: usize>(ty: crate::gguf::GgmlType, avx2: bool, w: &[u8], xs: [super::XRow; N]) -> [f32; N] {
         use crate::gguf::GgmlType as T;
         match (ty, avx2) {
+            (T::Q2K, true) => unsafe { q2k_row_avx2(w, xs) },
+            (T::Q2K, false) => q2k_row_scalar(w, xs),
             (T::Q3K, true) => unsafe { q3k_row_avx2(w, xs) },
             (T::Q3K, false) => q3k_row_scalar(w, xs),
             (T::Q4K, true) => unsafe { q4k_row_avx2(w, xs) },
@@ -891,6 +991,7 @@ impl<'a> Matrix<'a> {
                     }
                 }
             }
+            GgmlType::Q2K => kernels::dequant_q2k(row, out),
             GgmlType::Q3K => kernels::dequant_q3k(row, out),
             GgmlType::Q4K => kernels::dequant_q4k(row, out),
             GgmlType::Q5K => kernels::dequant_q5k(row, out),
@@ -1461,7 +1562,7 @@ mod tests {
         // activations exactly as the integer kernels see them
         let xd: Vec<f32> = (0..n * cols).map(|i| xq.quants[i] as f32 * xq.scales[i / QK8_0]).collect();
 
-        for ty in [GgmlType::Q3K, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
+        for ty in [GgmlType::Q2K, GgmlType::Q3K, GgmlType::Q4K, GgmlType::Q5K, GgmlType::Q6K] {
             let (per, bytes) = ty.block().unwrap();
             let mut data: Vec<u8> = (0..rows * cols / per * bytes).map(|_| rnd()).collect();
             for blk in data.chunks_exact_mut(bytes) {
@@ -1471,6 +1572,10 @@ mod tests {
                     GgmlType::Q4K | GgmlType::Q5K => {
                         blk[0..2].copy_from_slice(&h);
                         blk[2..4].copy_from_slice(&f32_to_f16(0.004).to_le_bytes());
+                    }
+                    GgmlType::Q2K => {
+                        blk[80..82].copy_from_slice(&h);
+                        blk[82..84].copy_from_slice(&f32_to_f16(0.004).to_le_bytes());
                     }
                     GgmlType::Q3K => blk[108..110].copy_from_slice(&h),
                     _ => blk[208..210].copy_from_slice(&h),

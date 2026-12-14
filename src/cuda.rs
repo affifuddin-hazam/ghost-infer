@@ -513,7 +513,7 @@ __global__ void rmsnorm(const float* __restrict__ x, const float* __restrict__ w
     float ss = 0.f;
     for (int i = threadIdx.x; i < cols; i += blockDim.x) ss += xr[i] * xr[i];
     ss = block_sum(ss, sh);
-    float scale = rsqrtf(ss / cols + eps);
+    float scale = eps < 0.f ? 1.f : rsqrtf(ss / cols + eps); // eps < 0: the input is normed already (Qwen4)
     for (int i = threadIdx.x; i < cols; i += blockDim.x) o[i] = xr[i] * scale * w[i];
 }
 
@@ -528,7 +528,7 @@ __global__ void rmsnorm_q8(const float* __restrict__ x, const float* __restrict_
     float ss = 0.f;
     for (int i = threadIdx.x; i < nv; i += blockDim.x) { float4 v = xr[i]; ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w; }
     ss = block_sum(ss, sh);
-    float scale = rsqrtf(ss / cols + eps);
+    float scale = eps < 0.f ? 1.f : rsqrtf(ss / cols + eps);
     size_t r = blockIdx.x;
     for (int base = 0; base < nv; base += blockDim.x) { // every lane takes part in the shuffles
         int i = base + threadIdx.x;
@@ -559,9 +559,9 @@ __global__ void rmsnorm_both(const float* __restrict__ x, const float* __restric
     float ss = 0.f;
     for (int i = threadIdx.x; i < nv; i += blockDim.x) { float4 v = xr[i]; ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w; }
     ss = block_sum(ss, sh);
-    float fa = rsqrtf(sa / cols + eps);
+    float fa = eps < 0.f ? 1.f : rsqrtf(sa / cols + eps);
     for (int i = threadIdx.x; i < cols; i += blockDim.x) out[i] = xs[i] * fa * w[i];
-    float scale = rsqrtf(ss / cols + eps);
+    float scale = eps < 0.f ? 1.f : rsqrtf(ss / cols + eps);
     for (int base = 0; base < nv; base += blockDim.x) {
         int i = base + threadIdx.x;
         bool ok = i < nv;
@@ -1083,6 +1083,80 @@ __device__ __forceinline__ void q3k_dp4a(DP4A_PARAMS) {
         }
 }
 
+// Q2_K, repacked at upload to 96-byte blocks: 16 scale bytes (low nibble the scale, high the min), 64 bytes of
+// 2-bit values laid out as Q3_K's 2-bit pairs, f16 d and f16 dmin, 12 pad bytes. Lanes walk it as q3k_dp4a does
+// (the scale of 16 values is indexed the same way); a value is d * scale * q - dmin * min, q unsigned 0..3, so
+// each 8-value part adds d * scale * (q . x) - dmin * min * (sum of x).
+#define Q2K_GPU_BYTES 96
+template <int NT, int R>
+__device__ __forceinline__ void q2k_dp4a(DP4A_PARAMS) {
+    int row0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * R;
+    int lane = threadIdx.x & 31;
+    if (row0 >= rows) return;
+    int nsb = cols >> 8;
+    int qsel = lane >> 3, l8 = lane & 7, half = l8 >> 2, l0 = 8 * (l8 & 3), sub = l0 >> 4;
+    size_t row_bytes = (size_t)nsb * Q2K_GPU_BYTES;
+    float acc[R][NT];
+    #pragma unroll
+    for (int r = 0; r < R; r++)
+        #pragma unroll
+        for (int j = 0; j < NT; j++) acc[r][j] = 0.f;
+    #pragma unroll 2
+    for (int sb = qsel; sb < nsb; sb += 4) {
+        int q[R][4][2], sc[R][4], mn[R][4];
+        float d[R], dm[R];
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            int row = min(row0 + r, rows - 1); // past the end: computed, never stored
+            const unsigned char* b = w + (size_t)row * row_bytes + (size_t)sb * Q2K_GPU_BYTES;
+            // this lane's 4 scale bytes (groups 0..3 of its half and 16-value part) are bytes 8*half + 2*g + sub
+            int2 sw = *reinterpret_cast<const int2*>(b + 8 * half);
+            int2 qs = *reinterpret_cast<const int2*>(b + 16 + 32 * half + l0);
+            unsigned dd = *reinterpret_cast<const unsigned*>(b + 80);
+            d[r] = h2f(dd & 0xFFFF);
+            dm[r] = h2f(dd >> 16);
+            #pragma unroll
+            for (int g = 0; g < 4; g++) {
+                q[r][g][0] = (qs.x >> (2 * g)) & 0x03030303;
+                q[r][g][1] = (qs.y >> (2 * g)) & 0x03030303;
+                int i = 2 * g + sub; // byte 0..7 of the two words
+                unsigned byte = ((unsigned)(i < 4 ? sw.x : sw.y) >> (8 * (i & 3))) & 0xFF;
+                sc[r][g] = byte & 0xF;
+                mn[r][g] = byte >> 4;
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < NT; j++) {
+            if (j < n) {
+                const signed char* x = xq + (size_t)j * cols;
+                const float* dx = xd + (size_t)j * (cols >> 5);
+                #pragma unroll
+                for (int g = 0; g < 4; g++) {
+                    int pos = sb * 256 + 128 * half + 32 * g + l0;
+                    int2 xv = *reinterpret_cast<const int2*>(x + pos);
+                    float dg = dx[pos >> 5];
+                    int sx = __dp4a(0x01010101, xv.x, __dp4a(0x01010101, xv.y, 0));
+                    #pragma unroll
+                    for (int r = 0; r < R; r++) {
+                        int dot = __dp4a(q[r][g][0], xv.x, __dp4a(q[r][g][1], xv.y, 0));
+                        acc[r][j] += dg * (d[r] * (float)(sc[r][g] * dot) - dm[r] * (float)(mn[r][g] * sx));
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < R; r++)
+        #pragma unroll
+        for (int j = 0; j < NT; j++) {
+            float v = warp_sum(acc[r][j]);
+            if (lane == 0 && j < n && row0 + r < rows) {
+                size_t idx = (size_t)j * out_stride + out_off + row0 + r;
+                out[idx] = accumulate ? out[idx] + v : v;
+            }
+        }
+}
+
 // Q8_0 (used for draft models): one row per warp, each lane 16 int8 weights and 16 activations per step.
 template <int NT>
 __device__ __forceinline__ void q8_dp4a(DP4A_PARAMS) {
@@ -1459,6 +1533,11 @@ __global__ void moe_gate_up_q3k(const unsigned long long* __restrict__ ptrs, con
                                 const int* __restrict__ xs, float* __restrict__ out, int rows, int cols) {
     q3k_dp4a<1, 1>(reinterpret_cast<const unsigned char*>(ptrs[blockIdx.y]), nullptr, xq, xd, xs, out + (size_t)blockIdx.y * rows, rows, cols, 1, 0, 0, 0);
 }
+// the same for Q2_K gate and up (Qwen4's Q2_K files)
+__global__ void moe_gate_up_q2k(const unsigned long long* __restrict__ ptrs, const signed char* __restrict__ xq, const float* __restrict__ xd,
+                                const int* __restrict__ xs, float* __restrict__ out, int rows, int cols) {
+    q2k_dp4a<1, 1>(reinterpret_cast<const unsigned char*>(ptrs[blockIdx.y]), nullptr, xq, xd, xs, out + (size_t)blockIdx.y * rows, rows, cols, 1, 0, 0, 0);
+}
 // down: expert k reads its own activations (row k of xq / xd / xs, written by silu_q8)
 __global__ void moe_down_q4k(const unsigned long long* __restrict__ ptrs, int nk, const signed char* __restrict__ xq, const float* __restrict__ xd,
                              const int* __restrict__ xs, float* __restrict__ out, int rows, int cols) {
@@ -1546,6 +1625,11 @@ __global__ void moe_gate_up_q3k_n(const unsigned long long* __restrict__ ptrs, c
                                   const float* __restrict__ xd, const int* __restrict__ xs, float* __restrict__ out, int rows, int cols) {
     if ((int)blockIdx.y >= 2 * *nkp) return;
     q3k_dp4a<1, 1>(reinterpret_cast<const unsigned char*>(ptrs[blockIdx.y]), nullptr, xq, xd, xs, out + (size_t)blockIdx.y * rows, rows, cols, 1, 0, 0, 0);
+}
+__global__ void moe_gate_up_q2k_n(const unsigned long long* __restrict__ ptrs, const int* __restrict__ nkp, const signed char* __restrict__ xq,
+                                  const float* __restrict__ xd, const int* __restrict__ xs, float* __restrict__ out, int rows, int cols) {
+    if ((int)blockIdx.y >= 2 * *nkp) return;
+    q2k_dp4a<1, 1>(reinterpret_cast<const unsigned char*>(ptrs[blockIdx.y]), nullptr, xq, xd, xs, out + (size_t)blockIdx.y * rows, rows, cols, 1, 0, 0, 0);
 }
 __global__ void moe_down_q4k_n(const unsigned long long* __restrict__ ptrs, const int* __restrict__ nkp, const signed char* __restrict__ xq,
                                const float* __restrict__ xd, const int* __restrict__ xs, float* __restrict__ out, int rows, int cols) {
@@ -3721,7 +3805,7 @@ __global__ void rmsnorm_rows(const float* __restrict__ x, int xs, const float* _
     float ss = 0.f;
     for (int i = threadIdx.x; i < cols; i += blockDim.x) ss += xr[i] * xr[i];
     ss = block_sum(ss, sh);
-    float scale = rsqrtf(ss / cols + eps);
+    float scale = eps < 0.f ? 1.f : rsqrtf(ss / cols + eps); // eps < 0: the input is normed already (Qwen4)
     for (int i = threadIdx.x; i < cols; i += blockDim.x) o[i] = xr[i] * scale * w[i];
 }
 
@@ -4174,10 +4258,10 @@ __global__ void delta_scan(const float* __restrict__ x, int stride, const float*
     for (int i = 0; i < DN_HD; i++) st[i * DN_HD] = s[i];
 }
 
-// Gated RMSNorm of each value head's output, in place: o / rms(o) * w * silu(z), z from the projected rows
-// (x + z_off, stride floats apart). grid (tokens, v_heads), block = hd.
+// Gated RMSNorm of each value head's output, in place: o / rms(o) * w * silu(z) (sig: * sigmoid(z), Qwen4), z
+// from the projected rows (x + z_off, stride floats apart). grid (tokens, v_heads), block = hd.
 __global__ void delta_norm(float* __restrict__ o, const float* __restrict__ x, int stride, int z_off, const float* __restrict__ w,
-                           int v_heads, int hd, float eps) {
+                           int v_heads, int hd, float eps, int sig) {
     __shared__ float sh[32];
     int b = blockIdx.x, h = blockIdx.y;
     float* v = o + ((size_t)b * v_heads + h) * hd;
@@ -4188,7 +4272,132 @@ __global__ void delta_norm(float* __restrict__ o, const float* __restrict__ x, i
     float inv = rsqrtf(ss / hd + eps);
     for (int d = threadIdx.x; d < hd; d += blockDim.x) {
         float zz = z[d];
-        v[d] = v[d] * inv * w[d] * zz / (1.f + __expf(-zz));
+        v[d] = v[d] * inv * w[d] * (sig ? 1.f : zz) / (1.f + __expf(-zz));
+    }
+}
+
+// ---- Qwen4's hyper-connections (qwen4.rs): the residual is hc streams of dim per token (xhc) ----
+// every stream of every token starts as the embedding. grid (dim / 256, n), block 256
+__global__ void hc_init(float* __restrict__ xhc, const float* __restrict__ x, int dim, int hc) {
+    int b = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    float v = x[(size_t)b * dim + i];
+    for (int st = 0; st < hc; st++) xhc[((size_t)b * hc + st) * dim + i] = v;
+}
+// each stream normed on its own with its own weights: xn[b][s] = rmsnorm(xhc[b][s]) * w[s]. grid (n * hc), block 256
+__global__ void hc_norm(const float* __restrict__ xhc, const float* __restrict__ w, float* __restrict__ xn, int dim, int hc, float eps) {
+    __shared__ float sh[32];
+    size_t r = blockIdx.x;
+    const float* x = xhc + r * dim;
+    const float* g = w + (size_t)(r % hc) * dim;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) ss += x[i] * x[i];
+    ss = block_sum(ss, sh);
+    float sc = rsqrtf(ss / dim + eps);
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) xn[r * dim + i] = x[i] * sc * g[i];
+}
+// the low-rank part: lo = silu(li / hc) over its first lr values, inj = the next hc / hc (when inject). grid n, block 256
+__global__ void hc_lo(const float* __restrict__ li, int rows, float* __restrict__ lo, float* __restrict__ inj, int lr, int hc, int inject) {
+    int b = blockIdx.x;
+    const float* r = li + (size_t)b * rows;
+    for (int i = threadIdx.x; i < lr; i += blockDim.x) {
+        float v = r[i] / hc;
+        lo[(size_t)b * lr + i] = v / (1.f + __expf(-v));
+    }
+    if (inject && threadIdx.x < hc) inj[b * hc + threadIdx.x] = r[lr + threadIdx.x] / hc;
+}
+// the block's input: out[b] = mean over s of xn[b][s] * sigmoid(gate[b][s]), also kept in keep. grid (dim / 256, n)
+__global__ void hc_out(const float* __restrict__ xn, const float* __restrict__ gate, float* __restrict__ out, float* __restrict__ keep, int dim, int hc) {
+    int b = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    float v = 0.f;
+    for (int st = 0; st < hc; st++) {
+        size_t at = ((size_t)b * hc + st) * dim + i;
+        v += xn[at] / (1.f + __expf(-gate[at]));
+    }
+    v /= hc;
+    out[(size_t)b * dim + i] = v;
+    if (keep) keep[(size_t)b * dim + i] = v;
+}
+// the block's output (x minus the input it was given) back into every stream with 2 * sigmoid(inj). grid (dim / 256, n)
+__global__ void hc_combine(float* __restrict__ xhc, const float* __restrict__ x, const float* __restrict__ keep, const float* __restrict__ inj, int dim, int hc) {
+    int b = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= dim) return;
+    float y = x[(size_t)b * dim + i] - keep[(size_t)b * dim + i];
+    for (int st = 0; st < hc; st++) {
+        float w = 2.f / (1.f + __expf(-inj[b * hc + st]));
+        xhc[((size_t)b * hc + st) * dim + i] += w * y;
+    }
+}
+// ---- Qwen4's PLE layer: the gathered n-gram rows' key and value (matmuls) to the streams ----
+// per token and stream: the gate from rmsnorm(key) . rmsnorm(stream) / sqrt(dim) through a signed square root,
+// the gated value (gated) and its norm (normed, the convolution's input). grid (n * hc), block 256
+__global__ void ple_gate(const float* __restrict__ key, const float* __restrict__ xhc, const float* __restrict__ value,
+                         const float* __restrict__ nk, const float* __restrict__ nq, const float* __restrict__ nc,
+                         float* __restrict__ gated, float* __restrict__ normed, int dim, int hc, float eps) {
+    __shared__ float sh[32];
+    __shared__ float gs;
+    size_t r = blockIdx.x;
+    int st = r % hc, b = r / hc;
+    const float* k = key + r * dim;
+    const float* x = xhc + r * dim;
+    float sk = 0.f, sx = 0.f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) { sk += k[i] * k[i]; sx += x[i] * x[i]; }
+    sk = block_sum(sk, sh);
+    sx = block_sum(sx, sh);
+    float ik = rsqrtf(sk / dim + eps), ix = rsqrtf(sx / dim + eps);
+    float dot = 0.f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) dot += (k[i] * ik * nk[st * dim + i]) * (x[i] * ix * nq[st * dim + i]);
+    dot = block_sum(dot, sh);
+    if (threadIdx.x == 0) {
+        float v = dot / sqrtf((float)dim);
+        float mag = sqrtf(fmaxf(fabsf(v), 1e-6f));
+        float sg = v > 0.f ? 1.f : (v < 0.f ? -1.f : 0.f);
+        gs = 1.f / (1.f + __expf(-sg * mag));
+    }
+    __syncthreads();
+    float gt = gs;
+    const float* vb = value + (size_t)b * dim;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) { float g = vb[i] * gt; gated[r * dim + i] = g; ss += g * g; }
+    ss = block_sum(ss, sh);
+    float sc = rsqrtf(ss / dim + eps);
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) normed[r * dim + i] = vb[i] * gt * sc * nc[st * dim + i];
+}
+// value of channel c at batch time t (before the batch: the history, oldest first, H positions)
+__device__ __forceinline__ float ple_at(const float* normed, const float* hist, int t, int c, int wide, int H) {
+    if (t >= 0) return normed[(size_t)t * wide + c];
+    int i = H + t;
+    return i >= 0 ? hist[(size_t)i * wide + c] : 0.f;
+}
+// the dilated causal convolution, silu, and gated + it into the streams. grid (wide / 256, n)
+__global__ void ple_conv(float* __restrict__ xhc, const float* __restrict__ gated, const float* __restrict__ normed, const float* __restrict__ hist,
+                         const float* __restrict__ w, int wide, int K, int dil, int H) {
+    int b = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= wide) return;
+    float acc = 0.f;
+    for (int tap = 0; tap < K; tap++) acc += w[(size_t)c * K + tap] * ple_at(normed, hist, b - (K - 1 - tap) * dil, c, wide, H);
+    size_t at = (size_t)b * wide + c;
+    xhc[at] += gated[at] + acc / (1.f + __expf(-acc));
+}
+// the history moved past the batch (into tmp; ple_keep copies it back) . grid (wide / 256, H)
+__global__ void ple_hist(const float* __restrict__ normed, const float* __restrict__ hist, float* __restrict__ tmp, int n, int wide, int H) {
+    int i = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= wide) return;
+    tmp[(size_t)i * wide + c] = ple_at(normed, hist, n - H + i, c, wide, H);
+}
+// tmp back into the history, and the last P tokens (as id + 1, 0: none) after the batch's. grid (wide * H / 256)
+__global__ void ple_keep(const float* __restrict__ tmp, float* __restrict__ hist, int count, const int* __restrict__ tokens, int n, int P) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (size_t)count) hist[i] = tmp[i];
+    if (i == 0) {
+        float* prev = hist + count;
+        float nw[4];
+        for (int j = 0; j < P; j++) {
+            int back = P - j;
+            nw[j] = back <= n ? (float)tokens[n - back] + 1.f : prev[j + n];
+        }
+        for (int j = 0; j < P; j++) prev[j] = nw[j];
     }
 }
 
@@ -5631,10 +5840,12 @@ struct Kernels {
     lora_b: Ptr,
     add_rows: Ptr,
     moe_gate_up_q3k: Ptr,
+    moe_gate_up_q2k: Ptr,
     moe_down_q4k: Ptr,
     moe_down_q5k: Ptr,
     moe_topk: Ptr,
     moe_gate_up_q3k_n: Ptr,
+    moe_gate_up_q2k_n: Ptr,
     silu_q8_n: Ptr,
     moe_down_q4k_n: Ptr,
     moe_down_q5k_n: Ptr,
@@ -5669,6 +5880,15 @@ struct Kernels {
     delta_scan: Ptr,
     delta_norm: Ptr,
     gated_add: Ptr,
+    hc_init: Ptr,
+    hc_norm: Ptr,
+    hc_lo: Ptr,
+    hc_out: Ptr,
+    hc_combine: Ptr,
+    ple_gate: Ptr,
+    ple_conv: Ptr,
+    ple_hist: Ptr,
+    ple_keep: Ptr,
     // 2-bit experts
     moe_gate_up_iq2: Ptr,
     moe_down_iq2: Ptr,
@@ -5876,10 +6096,12 @@ impl Kernels {
                 lora_b: get("lora_b")?,
                 add_rows: get("add_rows")?,
                 moe_gate_up_q3k: get("moe_gate_up_q3k")?,
+                moe_gate_up_q2k: get("moe_gate_up_q2k")?,
                 moe_down_q4k: get("moe_down_q4k")?,
                 moe_down_q5k: get("moe_down_q5k")?,
                 moe_topk: get("moe_topk")?,
                 moe_gate_up_q3k_n: get("moe_gate_up_q3k_n")?,
+                moe_gate_up_q2k_n: get("moe_gate_up_q2k_n")?,
                 silu_q8_n: get("silu_q8_n")?,
                 moe_down_q4k_n: get("moe_down_q4k_n")?,
                 moe_down_q5k_n: get("moe_down_q5k_n")?,
@@ -5912,6 +6134,15 @@ impl Kernels {
                 delta_scan: get("delta_scan")?,
                 delta_norm: get("delta_norm")?,
                 gated_add: get("gated_add")?,
+                hc_init: get("hc_init")?,
+                hc_norm: get("hc_norm")?,
+                hc_lo: get("hc_lo")?,
+                hc_out: get("hc_out")?,
+                hc_combine: get("hc_combine")?,
+                ple_gate: get("ple_gate")?,
+                ple_conv: get("ple_conv")?,
+                ple_hist: get("ple_hist")?,
+                ple_keep: get("ple_keep")?,
                 moe_gate_up_iq2: get("moe_gate_up_iq2")?,
                 moe_down_iq2: get("moe_down_iq2")?,
                 iq2_to_q8: get("iq2_to_q8")?,
@@ -5990,6 +6221,7 @@ struct Uploader {
     stream: Ptr,
     next: usize,
     files: Vec<std::fs::File>, // one read handle per worker thread
+    files_of: std::path::PathBuf, // the file they read (a split model's tensors come from several)
     wait_secs: f64,            // GHOST_INFER_LOAD_TIMES: time spent waiting for the GPU copies
     file_secs: f64,            // reading (and repacking) tensors
     alloc_secs: f64,
@@ -6029,7 +6261,7 @@ const Q3K_CONV: usize = 16 << 20;
 impl Uploader {
     fn new() -> Result<Uploader, String> {
         let a = api()?;
-        let mut up = Uploader { pinned: [std::ptr::null_mut(); 2], events: [std::ptr::null_mut(); 2], stream: std::ptr::null_mut(), next: 0, files: Vec::new(), wait_secs: 0.0, bytes: 0, file_secs: 0.0, alloc_secs: 0.0, arena: None };
+        let mut up = Uploader { pinned: [std::ptr::null_mut(); 2], events: [std::ptr::null_mut(); 2], stream: std::ptr::null_mut(), next: 0, files: Vec::new(), files_of: std::path::PathBuf::new(), wait_secs: 0.0, bytes: 0, file_secs: 0.0, alloc_secs: 0.0, arena: None };
         unsafe {
             for i in 0..2 {
                 let mut p: *mut c_void = std::ptr::null_mut();
@@ -6094,6 +6326,10 @@ impl Uploader {
     }
 
     fn open(&mut self, path: &std::path::Path) -> Result<(), String> {
+        if self.files_of != path {
+            self.files.clear();
+            self.files_of = path.to_path_buf();
+        }
         if self.files.is_empty() {
             for _ in 0..rayon::current_num_threads().max(1) {
                 self.files.push(std::fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?);
@@ -6396,21 +6632,21 @@ fn upload_parts_as(g: &Gguf, names: &[String], up: &mut Uploader, keep_iq2: bool
                 // PTQ1_0 rows repacked for the decode kernels (same size; see ptq1_repack_row)
                 Fmt::Iq2 if t.ty == GgmlType::Ptq1_0 => {
                     let row_bytes = cols / 128 * 28;
-                    up.put_repacked(dst, &g.path, t.offset as u64, t.n_bytes, (row_bytes, row_bytes), &mut d, |i, o| {
+                    up.put_repacked(dst, g.file_of(t), t.offset as u64, t.n_bytes, (row_bytes, row_bytes), &mut d, |i, o| {
                         ptq1_repack_row(i, o);
                         0.0
                     })?;
                     d.clear();
                 }
                 // the GGUF blocks as they are, straight from the file
-                Fmt::Q4K | Fmt::Iq2 => up.put_file(dst, &g.path, t.offset as u64, t.n_bytes)?,
+                Fmt::Q4K | Fmt::Iq2 => up.put_file(dst, g.file_of(t), t.offset as u64, t.n_bytes)?,
                 // 210-byte blocks: the f16 d at the end goes to its own array
-                Fmt::Q6K => up.put_repacked(dst, &g.path, t.offset as u64, t.n_bytes, (210, GPU_Q6K_BYTES), &mut d, |i, o| {
+                Fmt::Q6K => up.put_repacked(dst, g.file_of(t), t.offset as u64, t.n_bytes, (210, GPU_Q6K_BYTES), &mut d, |i, o| {
                     o.copy_from_slice(&i[..GPU_Q6K_BYTES]);
                     f16_to_f32(u16::from_le_bytes([i[GPU_Q6K_BYTES], i[GPU_Q6K_BYTES + 1]]))
                 })?,
                 // 110-byte blocks reordered: header (scales, d) first, then the high bits and the 2-bit pairs
-                Fmt::Q3K => up.put_repacked(dst, &g.path, t.offset as u64, t.n_bytes, (110, Q3K_GPU_BYTES), &mut d, |i, o| {
+                Fmt::Q3K => up.put_repacked(dst, g.file_of(t), t.offset as u64, t.n_bytes, (110, Q3K_GPU_BYTES), &mut d, |i, o| {
                     q3k_repack(i, o);
                     0.0
                 })?,
@@ -6420,7 +6656,7 @@ fn upload_parts_as(g: &Gguf, names: &[String], up: &mut Uploader, keep_iq2: bool
                     d.extend_from_slice(&ds);
                 }
                 // 34-byte blocks: f16 d, then 32 int8 values
-                Fmt::Q8 => up.put_repacked(dst, &g.path, t.offset as u64, t.n_bytes, (34, 32), &mut d, |i, o| {
+                Fmt::Q8 => up.put_repacked(dst, g.file_of(t), t.offset as u64, t.n_bytes, (34, 32), &mut d, |i, o| {
                     o.copy_from_slice(&i[2..]);
                     f16_to_f32(u16::from_le_bytes([i[0], i[1]]))
                 })?,
@@ -6448,7 +6684,7 @@ fn upload_parts_as(g: &Gguf, names: &[String], up: &mut Uploader, keep_iq2: bool
 fn requant_q8(g: &Gguf, t: &TensorInfo) -> (Vec<u8>, Vec<f32>) {
     use rayon::prelude::*;
     let (cols, rows) = (t.dims[0] as usize, t.dims[1] as usize);
-    let m = crate::quant::Matrix { data: &g.mmap[t.offset..t.offset + t.n_bytes], ty: t.ty, rows, cols };
+    let m = crate::quant::Matrix { data: g.data(t), ty: t.ty, rows, cols };
     let mut q = vec![0u8; rows * cols];
     let mut d = vec![0f32; rows * cols / 32];
     q.par_chunks_mut(cols).zip(d.par_chunks_mut(cols / 32)).enumerate().for_each_init(
@@ -6478,6 +6714,74 @@ fn q3k_repack(blk: &[u8], o: &mut [u8]) {
     o[48..112].copy_from_slice(&blk[32..96]); // 2-bit pairs
 }
 
+/// A Q2_K block (84 bytes) as the GPU reads it (Q2K_GPU_BYTES): scales, the 2-bit values, d and dmin, padding.
+fn q2k_repack(blk: &[u8], o: &mut [u8]) {
+    o[..16].copy_from_slice(&blk[..16]);
+    o[16..80].copy_from_slice(&blk[16..80]);
+    o[80..84].copy_from_slice(&blk[80..84]);
+    o[84..96].fill(0);
+}
+const Q2K_GPU_BYTES: usize = 96;
+
+/// `ghost-infer q2kcheck <model> <tensor>`: a Q2_K matrix through the GPU expert kernel (moe_gate_up_q2k, as an
+/// expert's gate and up) and through the CPU's kernel, on the same int8 activations: the rows must agree.
+pub fn q2k_selftest(g: &Gguf, name: &str) -> Result<(), String> {
+    let t = g.tensor(name).ok_or_else(|| format!("no tensor {name}"))?;
+    if t.ty != GgmlType::Q2K || t.dims.len() != 2 {
+        return Err(format!("{name} is {} {:?}, not a 2-D Q2_K matrix", t.ty.name(), t.dims));
+    }
+    let (cols, rows) = (t.dims[0] as usize, t.dims[1] as usize);
+    let k = Kernels::compile_on(false, false)?;
+    let data = g.data(t);
+    let mut packed = vec![0u8; rows * (cols / 256) * Q2K_GPU_BYTES];
+    for (blk, o) in data.chunks_exact(84).zip(packed.chunks_exact_mut(Q2K_GPU_BYTES)) {
+        q2k_repack(blk, o);
+    }
+    let w = DeviceBuf::alloc(packed.len())?;
+    w.write(&packed)?;
+    let x: Vec<f32> = (0..cols).map(|i| ((i * 37 % 97) as f32 - 48.0) * 0.03).collect();
+    let mut xq = crate::quant::QuantizedBatch::default();
+    xq.quantize(&x, cols);
+    let (q, d, sm) = xq.parts();
+    let (qb, db, sb) = (DeviceBuf::alloc(cols)?, DeviceBuf::alloc(4 * d.len())?, DeviceBuf::alloc(4 * sm.len())?);
+    qb.write(q)?;
+    db.write(d)?;
+    sb.write(sm)?;
+    let ptrs = DeviceBuf::alloc(16)?;
+    ptrs.write(&[w.ptr, w.ptr])?;
+    let out = DeviceBuf::alloc(8 * rows)?;
+    k.launch(k.moe_gate_up_q2k, (rows.div_ceil(8) as u32, 2), 256, 0, &[Arg::P(ptrs.ptr), Arg::P(qb.ptr), Arg::P(db.ptr), Arg::P(sb.ptr), Arg::P(out.ptr), Arg::I(rows as i32), Arg::I(cols as i32)])?;
+    let mut gpu = vec![0f32; 2 * rows];
+    k.d2h(&mut gpu, out.ptr)?;
+    let mut cpu = vec![0f32; rows];
+    crate::quant::Matrix { data, ty: t.ty, rows, cols }.matmul(&x, &xq, &mut cpu);
+    let scale = cpu.iter().map(|v| v.abs()).fold(0f32, f32::max).max(1e-6);
+    let worst = (0..rows).map(|r| (gpu[r] - cpu[r]).abs().max((gpu[rows + r] - cpu[r]).abs())).fold(0f32, f32::max);
+    println!("{name}: {rows} rows x {cols}; GPU vs CPU worst difference {worst:.3e} ({:.2e} of the largest output {scale:.3})", worst / scale);
+    println!("rows 0..4  CPU {:?}
+           GPU {:?}", &cpu[..4], &gpu[..4]);
+    Ok(())
+}
+
+/// How a layer's experts are packed into a cache slot: gate and up repacked from Q3_K or Q2_K, or as in the
+/// file (2-bit i-quants); the down always as in the file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pack {
+    Q3K,
+    Q2K,
+    Raw,
+}
+
+fn pack_of(t: &[ExpertTensor; 3]) -> Pack {
+    if iq2_fmt(t).is_some() {
+        Pack::Raw
+    } else if t[0].ty == GgmlType::Q2K {
+        Pack::Q2K
+    } else {
+        Pack::Q3K
+    }
+}
+
 fn upload_one(g: &Gguf, name: &str, up: &mut Uploader) -> Result<GpuMatrix, String> {
     Ok(upload_parts(g, &[name.to_string()], up)?.pop().unwrap().0)
 }
@@ -6488,7 +6792,7 @@ fn upload_f16(g: &Gguf, name: &str, up: &mut Uploader) -> Result<DeviceBuf, Stri
     let t = g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
     let cols = t.dims[0] as usize;
     let rows = t.n_elements() as usize / cols;
-    let m = crate::quant::Matrix { data: &g.mmap[t.offset..t.offset + t.n_bytes], ty: t.ty, rows, cols };
+    let m = crate::quant::Matrix { data: g.data(t), ty: t.ty, rows, cols };
     let mut h = vec![0u16; rows * cols];
     let mut row = vec![0f32; cols];
     for (r, out) in h.chunks_exact_mut(cols).enumerate() {
@@ -6505,7 +6809,7 @@ fn upload_f32(g: &Gguf, name: &str, up: &mut Uploader) -> Result<DeviceBuf, Stri
     let t = g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
     let n = t.n_elements() as usize;
     let mut v = vec![0f32; n];
-    crate::quant::Matrix { data: &g.mmap[t.offset..t.offset + t.n_bytes], ty: t.ty, rows: 1, cols: n }.row_f32(0, &mut v);
+    crate::quant::Matrix { data: g.data(t), ty: t.ty, rows: 1, cols: n }.row_f32(0, &mut v);
     up.put_vec(&v)
 }
 
@@ -6515,7 +6819,7 @@ fn upload_vec(g: &Gguf, name: &str, up: &mut Uploader) -> Result<DeviceBuf, Stri
         return Err(format!("GPU backend expects F32 norm weights ({name} is {})", t.ty.name()));
     }
     let buf = up.alloc(t.n_bytes)?;
-    up.put(buf.ptr, &g.mmap[t.offset..t.offset + t.n_bytes])?;
+    up.put(buf.ptr, g.data(t))?;
     Ok(buf)
 }
 
@@ -6530,6 +6834,38 @@ struct GpuLayer {
     ffn_norm: DeviceBuf,
     ffn: GpuFfn,
     lora: GpuLayerLora,
+    /// Qwen4: the mixers before the attention and the feed-forward (its norms are then ones), and the PLE layer
+    hc: Option<[GpuHcMix; 2]>,
+    ple: Option<GpuPle>,
+}
+
+/// One hyper-connection mixer on the GPU (see qwen4::HcMix).
+struct GpuHcMix {
+    norm: DeviceBuf,
+    down: GpuMatrix,
+    up: GpuMatrix,
+    inject: bool,
+}
+
+/// The PLE layer's weights on the GPU (see qwen4::PleLayer).
+struct GpuPle {
+    key: GpuMatrix,
+    value: GpuMatrix,
+    norm_key: DeviceBuf,
+    norm_query: DeviceBuf,
+    norm_conv: DeviceBuf,
+    conv: DeviceBuf,
+}
+
+/// The n-gram table, read on the CPU (its rows are gathered there and copied to the GPU).
+struct PleTable {
+    map: memmap2::Mmap,
+    offset: usize,
+    bytes: usize,
+    ty: GgmlType,
+    rows: usize,
+    cols: usize,
+    cfg: crate::qwen4::Ple,
 }
 
 /// One LoRA pair on the GPU (see lora.rs): A (r x cols) and B (rows x r) in f32, added at row `off` of
@@ -6835,17 +7171,19 @@ struct CpuMoe {
     _trim: Trimmer,      // first, as the prefetcher: its thread stops before the mapping it releases goes
     prefetch: Prefetcher, // first, so its thread has stopped before the mapping it reads goes
     uses: Arc<ExpertUse>,
-    file: std::fs::File, // for reading experts without mapping them in (prompts, under a RAM floor)
-    mmap: memmap2::Mmap,
+    files: Vec<std::fs::File>, // per file of the model: for reading experts without mapping them in (prompts, under a RAM floor)
+    maps: Vec<memmap2::Mmap>,  // per file of the model (a split model has several)
     n_experts: usize,
     routers: Vec<Vec<f32>>,          // per layer: n_experts rows of dim logit weights (empty: a dense layer)
     biases: Vec<Option<Vec<f32>>>,   // deepseek2: per-expert pick bias
     tensors: Vec<[ExpertTensor; 3]>, // per layer: gate, up, down (no rows: a dense layer)
 }
 
-/// Where one 3-D expert tensor lies in the file: expert e's matrix starts at offset + e * stride.
+/// Where one 3-D expert tensor lies in the model's files: expert e's matrix starts at offset + e * stride of
+/// file `shard`.
 #[derive(Clone, Copy)]
 struct ExpertTensor {
+    shard: usize,
     offset: usize,
     stride: usize,
     ty: GgmlType,
@@ -6855,8 +7193,12 @@ struct ExpertTensor {
 
 impl CpuMoe {
     fn load(g: &Gguf, cfg: &Config) -> Result<CpuMoe, String> {
-        let file = std::fs::File::open(&g.path).map_err(|e| format!("cannot open {}: {e}", g.path.display()))?;
-        let mmap = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("cannot map {}: {e}", g.path.display()))?;
+        let (mut files, mut maps) = (Vec::new(), Vec::new());
+        for sh in g.shards() {
+            let file = std::fs::File::open(&sh.path).map_err(|e| format!("cannot open {}: {e}", sh.path.display()))?;
+            maps.push(unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("cannot map {}: {e}", sh.path.display()))?);
+            files.push(file);
+        }
         let mut routers = Vec::with_capacity(cfg.n_layers);
         let mut tensors = Vec::with_capacity(cfg.n_layers);
         let mut biases = Vec::with_capacity(cfg.n_layers);
@@ -6864,14 +7206,14 @@ impl CpuMoe {
             let p = |s: &str| format!("blk.{i}.{s}.weight");
             if i < cfg.n_dense_lead {
                 // deepseek2's dense first layers: run as dense blocks on the GPU, nothing here
-                let none = ExpertTensor { offset: 0, stride: 0, ty: GgmlType::F32, rows: 0, cols: 0 };
+                let none = ExpertTensor { shard: 0, offset: 0, stride: 0, ty: GgmlType::F32, rows: 0, cols: 0 };
                 routers.push(Vec::new());
                 biases.push(None);
                 tensors.push([none; 3]);
                 continue;
             }
             biases.push(match g.tensor(&format!("blk.{i}.exp_probs_b.bias")) {
-                Some(t) if t.ty == GgmlType::F32 && t.n_elements() as usize == cfg.n_experts => Some(g.mmap[t.offset..t.offset + t.n_bytes].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()),
+                Some(t) if t.ty == GgmlType::F32 && t.n_elements() as usize == cfg.n_experts => Some(g.data(t).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()),
                 Some(t) => return Err(format!("{}: expected {} F32 values", t.name, cfg.n_experts)),
                 None => None,
             });
@@ -6879,23 +7221,27 @@ impl CpuMoe {
             if r.ty != GgmlType::F32 || r.n_elements() as usize != cfg.n_experts * cfg.dim {
                 return Err(format!("{}: expected an F32 router of {} x {}", r.name, cfg.n_experts, cfg.dim));
             }
-            routers.push(g.mmap[r.offset..r.offset + r.n_bytes].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect());
+            routers.push(g.data(r).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect());
             let part = |name: &str, rows: usize, cols: usize| -> Result<ExpertTensor, String> {
                 let t = g.tensor(&p(name)).ok_or_else(|| format!("missing tensor {}", p(name)))?;
                 if t.ty.block().is_none() || t.dims[..] != [cols as u64, rows as u64, cfg.n_experts as u64] {
                     return Err(format!("{}: unexpected {} tensor of shape {:?}", t.name, t.ty.name(), t.dims));
                 }
-                Ok(ExpertTensor { offset: t.offset, stride: t.n_bytes / cfg.n_experts, ty: t.ty, rows, cols })
+                Ok(ExpertTensor { shard: t.shard, offset: t.offset, stride: t.n_bytes / cfg.n_experts, ty: t.ty, rows, cols })
             };
             let (dim, ffn) = (cfg.dim, cfg.expert_ffn_dim);
             tensors.push([part("ffn_gate_exps", ffn, dim)?, part("ffn_up_exps", ffn, dim)?, part("ffn_down_exps", dim, ffn)?]);
         }
         let n = cfg.n_layers * cfg.n_experts;
         let uses = Arc::new(ExpertUse { tick: (0..n).map(|_| AtomicU32::new(0)).collect(), resident: (0..n).map(|_| AtomicBool::new(false)).collect() });
-        let base = mmap.as_ptr() as usize;
-        let layout: Vec<[(usize, usize); 3]> = tensors.iter().map(|ts| ts.map(|t| (base + t.offset, t.stride))).collect();
+        let layout: Vec<[(usize, usize); 3]> = tensors.iter().map(|ts| ts.map(|t| (maps[t.shard].as_ptr() as usize + t.offset, t.stride))).collect();
         let trim = Trimmer::start(uses.clone(), layout, cfg.n_experts);
-        Ok(CpuMoe { _trim: trim, prefetch: Prefetcher::new(), uses, file, mmap, n_experts: cfg.n_experts, routers, biases, tensors })
+        Ok(CpuMoe { _trim: trim, prefetch: Prefetcher::new(), uses, files, maps, n_experts: cfg.n_experts, routers, biases, tensors })
+    }
+
+    /// The address where a tensor's first expert is mapped.
+    fn at(&self, t: &ExpertTensor) -> usize {
+        self.maps[t.shard].as_ptr() as usize + t.offset
     }
 
     /// Notes that expert e of layer l is in use now (its pages are, or are about to be, in RAM).
@@ -6908,7 +7254,6 @@ impl CpuMoe {
     /// Starts reading layer l's experts (those `cached` does not hold in GPU memory) off the disk, as
     /// runs of neighbouring experts in file order.
     fn prefetch_layer(&self, l: usize, cached: &[i32]) {
-        let base = self.mmap.as_ptr() as usize;
         let mut ranges = Vec::new();
         for t in &self.tensors[l] {
             let mut e = 0;
@@ -6922,7 +7267,7 @@ impl CpuMoe {
                     self.touch(l, e); // read now for this batch: not the RAM floor's to release meanwhile
                     e += 1;
                 }
-                ranges.push((base + t.offset + first * t.stride, (e - first) * t.stride));
+                ranges.push((self.at(t) + first * t.stride, (e - first) * t.stride));
             }
         }
         if std::env::var_os("GHOST_INFER_NO_PREFETCH").is_none() && !ram_short() {
@@ -6934,7 +7279,7 @@ impl CpuMoe {
         self.touch(l, e);
         let m = |t: &ExpertTensor| {
             let at = t.offset + e * t.stride;
-            crate::quant::Matrix { data: &self.mmap[at..at + t.stride], ty: t.ty, rows: t.rows, cols: t.cols }
+            crate::quant::Matrix { data: &self.maps[t.shard][at..at + t.stride], ty: t.ty, rows: t.rows, cols: t.cols }
         };
         let [gate, up, down] = &self.tensors[l];
         crate::model::Expert { gate: m(gate), up: m(up), down: m(down) }
@@ -7008,7 +7353,7 @@ struct UploadJob {
     slot: usize,
     src: [(usize, usize); 3],
     gate_bytes: usize, // as the layer's experts sit in a slot (ExpertCache::pack_parts)
-    raw: bool,
+    raw: Pack,
     dst: u64,
     evicted: Option<[(usize, usize); 3]>, // the expert the slot held, back to the CPU: its pages are read in
 }
@@ -7195,10 +7540,12 @@ impl ExpertCache {
         // Q3_K gate and up with a Q4_K or Q5_K down (a Q3_K_M file gives its first layers Q5_K downs), or IQ2
         // (GHOST_INFER_NO_Q5K_CACHE=1: Q5_K downs stay on the CPU, as before)
         let q5k = std::env::var_os("GHOST_INFER_NO_Q5K_CACHE").is_none();
-        let cacheable: Vec<bool> = moe.tensors.iter().map(|t| (q3k(t) && (t[2].ty == GgmlType::Q4K || (q5k && t[2].ty == GgmlType::Q5K))) || iq2_fmt(t).is_some()).collect();
+        let q2k = |[g, u, _]: &[ExpertTensor; 3]| g.ty == GgmlType::Q2K && u.ty == GgmlType::Q2K;
+        let cacheable: Vec<bool> = moe.tensors.iter().map(|t| ((q3k(t) || q2k(t)) && (t[2].ty == GgmlType::Q4K || (q5k && t[2].ty == GgmlType::Q5K))) || iq2_fmt(t).is_some()).collect();
         let batch_ok = moe.tensors.iter().filter(|t| t[0].rows > 0).all(|t| (q3k(t) && matches!(t[2].ty, GgmlType::Q4K | GgmlType::Q5K)) || iq2_fmt(t).is_some());
         moe.tensors.iter().find(|t| t[0].rows > 0).ok_or("no expert layers")?;
-        let gate_bytes: Vec<usize> = moe.tensors.iter().map(|t| if q3k(t) { t[0].rows * (t[0].cols / 256) * Q3K_GPU_BYTES } else { t[0].stride }).collect();
+        // (prompt batches convert Q3_K experts to int8 on the GPU; Q2_K ones run on the CPU there: batch_ok is false)
+        let gate_bytes: Vec<usize> = moe.tensors.iter().map(|t| if q3k(t) { t[0].rows * (t[0].cols / 256) * Q3K_GPU_BYTES } else if q2k(t) { t[0].rows * (t[0].cols / 256) * Q2K_GPU_BYTES } else { t[0].stride }).collect();
         let expert_bytes = |l: usize| 2 * gate_bytes[l] + moe.tensors[l][2].stride;
         let slot_bytes = (0..moe.tensors.len()).filter(|&l| cacheable[l]).map(expert_bytes).max().unwrap_or(1);
         // a scratch slot holds any layer's expert (some downs are bigger formats than the cached ones)
@@ -7293,14 +7640,13 @@ impl ExpertCache {
         while let Ok(d) = old.done.try_recv() {
             self.landed(d);
         }
-        let base = moe.mmap.as_ptr() as usize;
         let mut freed = 0;
         while freed < bytes {
             let Some((buf, first)) = self.blocks.pop() else { break };
             let gone: Vec<(usize, usize)> = self.owner.drain(first..).flatten().collect();
             for (l, e) in gone {
                 self.set_slot(l, e, -1);
-                os::prefetch(&moe.tensors[l].map(|t| (base + t.offset + e * t.stride, t.stride)));
+                os::prefetch(&moe.tensors[l].map(|t| (moe.at(&t) + e * t.stride, t.stride)));
             }
             self.addr.truncate(first);
             self.used.truncate(first);
@@ -7318,11 +7664,20 @@ impl ExpertCache {
     /// blocks as they are; `raw` (2-bit experts): all three as they are.
     fn pack(&self, moe: &CpuMoe, l: usize, e: usize, out: &mut [u8]) -> usize {
         let ex = moe.expert(l, e);
-        Self::pack_parts(ex.gate.data, ex.up.data, ex.down.data, self.gate_bytes[l], iq2_fmt(&moe.tensors[l]).is_some(), out)
+        Self::pack_parts(ex.gate.data, ex.up.data, ex.down.data, self.gate_bytes[l], pack_of(&moe.tensors[l]), out)
     }
 
-    fn pack_parts(gate: &[u8], up: &[u8], down: &[u8], gate_bytes: usize, raw: bool, out: &mut [u8]) -> usize {
-        if raw {
+    fn pack_parts(gate: &[u8], up: &[u8], down: &[u8], gate_bytes: usize, raw: Pack, out: &mut [u8]) -> usize {
+        if raw == Pack::Q2K {
+            for (m, dst) in [(gate, 0), (up, gate_bytes)] {
+                for (blk, o) in m.chunks_exact(84).zip(out[dst..dst + gate_bytes].chunks_exact_mut(Q2K_GPU_BYTES)) {
+                    q2k_repack(blk, o);
+                }
+            }
+            out[2 * gate_bytes..2 * gate_bytes + down.len()].copy_from_slice(down);
+            return 2 * gate_bytes + down.len();
+        }
+        if raw == Pack::Raw {
             out[..gate.len()].copy_from_slice(gate);
             out[gate_bytes..gate_bytes + up.len()].copy_from_slice(up);
             out[2 * gate_bytes..2 * gate_bytes + down.len()].copy_from_slice(down);
@@ -7350,16 +7705,16 @@ impl ExpertCache {
         let bytes = if ram_short() {
             // a prompt uses nearly every expert: mapped in, they would fill the RAM the floor keeps free (and
             // be released and read again, over and over); read from the file they only pass through
-            let [g, u, d] = moe.tensors[l].map(|t| (t.offset + e * t.stride, t.stride));
+            let [g, u, d] = moe.tensors[l].map(|t| (t.offset + e * t.stride, t.stride, t.shard));
             self.read_buf.resize(g.1 + u.1 + d.1, 0);
             let (gb, rest) = self.read_buf.split_at_mut(g.1);
             let (ub, db) = rest.split_at_mut(u.1);
-            for (dst, (at, _)) in [(gb, g), (ub, u), (db, d)] {
-                read_exact_at(&moe.file, dst, at as u64)?;
+            for (dst, (at, _, sh)) in [(gb, g), (ub, u), (db, d)] {
+                read_exact_at(&moe.files[sh], dst, at as u64)?;
             }
             let (gate, rest) = self.read_buf.split_at(g.1);
             let (up, down) = rest.split_at(u.1);
-            Self::pack_parts(gate, up, down, self.gate_bytes[l], iq2_fmt(&moe.tensors[l]).is_some(), buf)
+            Self::pack_parts(gate, up, down, self.gate_bytes[l], pack_of(&moe.tensors[l]), buf)
         } else {
             self.pack(moe, l, e, buf)
         };
@@ -7458,8 +7813,7 @@ impl ExpertCache {
             if self.slot_of[l][e] >= 0 || self.queued[l][e] {
                 continue;
             }
-            let base = moe.mmap.as_ptr() as usize;
-            let ranges = |l: usize, e: usize| moe.tensors[l].map(|t| (base + t.offset + e * t.stride, t.stride));
+            let ranges = |l: usize, e: usize| moe.tensors[l].map(|t| (moe.at(&t) + e * t.stride, t.stride));
             let mut evicted = None;
             let slot = match self.free.pop() {
                 Some(s) => s,
@@ -7487,7 +7841,7 @@ impl ExpertCache {
             self.owner[slot] = Some((l, e));
             self.used[slot] = u64::MAX;
             self.queued[l][e] = true;
-            let job = UploadJob { l, e, slot, src: ranges(l, e), gate_bytes: self.gate_bytes[l], raw: iq2_fmt(&moe.tensors[l]).is_some(), dst: self.addr[slot], evicted };
+            let job = UploadJob { l, e, slot, src: ranges(l, e), gate_bytes: self.gate_bytes[l], raw: pack_of(&moe.tensors[l]), dst: self.addr[slot], evicted };
             if self.uploader.tx.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
                 // no upload thread: give the slot back
                 self.owner[slot] = None;
@@ -7663,6 +8017,8 @@ impl GpuWhisper {
             expert_weights_scale: 1.0,
             delta: None,
             attn_gated: false,
+            hc: None,
+            ple: None,
         };
         // its own non-blocking stream: it runs beside the language model, on a thread of its own
         let k = Arc::new(Kernels::compile_on(true, false)?);
@@ -7730,6 +8086,8 @@ impl GpuWhisper {
                 lora: None,
                 hadamard: None,
                 _fold_signs: Vec::new(),
+                hc_head: None,
+                ple_table: None,
                 _weights: None,
             },
             enc,
@@ -7882,7 +8240,7 @@ impl CsmFrames {
                 return Err(format!("{name} is {}, not F16", t.ty.name()));
             }
             let buf = DeviceBuf::alloc(t.n_bytes)?;
-            up.put(buf.ptr, &g.mmap[t.offset..t.offset + t.n_bytes])?;
+            up.put(buf.ptr, g.data(t))?;
             Ok(buf)
         };
         let frames = CsmFrames {
@@ -8012,6 +8370,9 @@ pub struct GpuModel {
     /// CPU), and the signs the matrices' `Fold`s point at
     hadamard: Option<crate::hadamard::Hadamard>,
     _fold_signs: Vec<DeviceBuf>,
+    /// Qwen4: the head's mixer (in place of output_norm), and the n-gram table
+    hc_head: Option<GpuHcMix>,
+    ple_table: Option<PleTable>,
     /// the weights' memory (dropped after the buffers pointing into it, which free nothing)
     _weights: Option<Arena>,
 }
@@ -8085,12 +8446,18 @@ impl GpuModel {
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for i in 0..cfg.n_layers {
             let p = |s: &str| format!("blk.{i}.{s}.weight");
-            let attn_norm = upload_vec(g, &p("attn_norm"), up)?;
+            // Qwen4: no block norms (the mixers give the blocks their input): ones, which the norm kernels pass
+            // through with a negative eps (block_eps)
+            let ones = |up: &mut Uploader| up.put_vec(&vec![1f32; cfg.dim]);
+            let attn_norm = if cfg.hc.is_some() { ones(up)? } else { upload_vec(g, &p("attn_norm"), up)? };
             let delta = if cfg.recurrent(i) {
                 let v = |s: &str| format!("blk.{i}.{s}");
                 // [q k v | z | ba]: beta and alpha from one tensor or (tiled) two, side by side either way
                 let mut parts = vec![p("attn_qkv"), p("attn_gate")];
-                if cfg.delta.is_some_and(|d| d.tiled) {
+                if g.tensor(&p("attn_qkv_gate")).is_some() {
+                    // Qwen4: the same rows, fused in two tensors
+                    parts = vec![p("attn_qkv_gate"), p("ssm_beta_alpha")];
+                } else if cfg.delta.is_some_and(|d| d.tiled) {
                     parts.extend([p("ssm_beta"), p("ssm_alpha")]);
                 } else {
                     parts.push(p("ssm_ba"));
@@ -8135,7 +8502,27 @@ impl GpuModel {
             let perm = if delta.is_some() { folding.as_ref().and_then(|f| f.ssm_perm).unwrap_or((0, 0, 0)) } else { (0, 0, 0) };
             fold_one(&mut wo, &wo_name, perm);
             // qwen3next names the norm before the feed-forward after the attention it follows
-            let ffn_norm = upload_vec(g, &p(if g.tensor(&p("ffn_norm")).is_some() { "ffn_norm" } else { "post_attention_norm" }), up)?;
+            let ffn_norm = if cfg.hc.is_some() { ones(up)? } else { upload_vec(g, &p(if g.tensor(&p("ffn_norm")).is_some() { "ffn_norm" } else { "post_attention_norm" }), up)? };
+            let (hc, ple) = match cfg.hc.as_ref() {
+                Some(_) => {
+                    let mix = |w: &str, up: &mut Uploader| -> Result<GpuHcMix, String> {
+                        Ok(GpuHcMix { norm: upload_vec(g, &p(&format!("hc_{w}_norm")), up)?, down: upload_one(g, &p(&format!("hc_{w}_down_inject")), up)?, up: upload_one(g, &p(&format!("hc_{w}_up")), up)?, inject: true })
+                    };
+                    let ple = match cfg.ple.as_ref().filter(|pl| pl.layer == i) {
+                        Some(_) => Some(GpuPle {
+                            key: upload_one(g, &p("ple_key"), up)?,
+                            value: upload_one(g, &p("ple_value"), up)?,
+                            norm_key: upload_vec(g, &p("ple_norm_key"), up)?,
+                            norm_query: upload_vec(g, &p("ple_norm_query"), up)?,
+                            norm_conv: upload_vec(g, &p("ple_norm_conv"), up)?,
+                            conv: upload_f32(g, &p("ple_conv1d"), up)?,
+                        }),
+                        None => None,
+                    };
+                    (Some([mix("attn", up)?, mix("ffn", up)?]), ple)
+                }
+                None => (None, None),
+            };
             let ffn = if cfg.is_moe() && i >= cfg.n_dense_lead {
                 let shared = if g.tensor(&p("ffn_gate_shexp")).is_some() {
                     Some((upload_parts(g, &[p("ffn_gate_shexp"), p("ffn_up_shexp")], up)?, upload_one(g, &p("ffn_down_shexp"), up)?))
@@ -8152,7 +8539,7 @@ impl GpuModel {
                 fold_one(&mut down, &p("ffn_down"), (0, 0, 0));
                 GpuFfn::Dense { gate_up, down }
             };
-            layers.push(GpuLayer { attn_norm, qkv, q_norm, k_norm, mla, delta, wo, ffn_norm, ffn, lora: GpuLayerLora::default() });
+            layers.push(GpuLayer { attn_norm, qkv, q_norm, k_norm, mla, delta, wo, ffn_norm, ffn, lora: GpuLayerLora::default(), hc, ple });
         }
         let moe = if cfg.is_moe() { Some(CpuMoe::load(g, &cfg)?) } else { None };
         let output = if g.tensor("output.weight").is_some() {
@@ -8171,8 +8558,9 @@ impl GpuModel {
         let host = cfg.is_moe() || big || rotated || matches!(g.get("ghost.embd_on_host"), Some(crate::gguf::Value::Bool(true)));
         let embd = match g.tensor("token_embd.weight") {
             Some(t) if host && output.is_some() && t.dims.len() == 2 && t.ty.block().is_some() => {
-                let file = std::fs::File::open(&g.path).map_err(|e| format!("cannot open {}: {e}", g.path.display()))?;
-                let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("cannot map {}: {e}", g.path.display()))?;
+                let path = g.file_of(t);
+                let file = std::fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+                let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("cannot map {}: {e}", path.display()))?;
                 Embd::Host { map, offset: t.offset, bytes: t.n_bytes, ty: t.ty, rows: t.dims[1] as usize, cols: t.dims[0] as usize }
             }
             Some(_) => Embd::Gpu(upload_parts_as(g, &["token_embd.weight".to_string()], up, false)?.pop().unwrap().0),
@@ -8232,16 +8620,30 @@ impl GpuModel {
         if let Some(rows) = out_rows.filter(|&r| r != cfg.vocab) {
             return Err(format!("output layer has {rows} rows but the vocabulary has {} tokens", cfg.vocab));
         }
-        let output_norm = upload_vec(g, "output_norm.weight", up)?;
+        let output_norm = if cfg.hc.is_some() { up.put_vec(&vec![1f32; cfg.dim])? } else { upload_vec(g, "output_norm.weight", up)? };
+        let hc_head = match cfg.hc {
+            Some(_) => Some(GpuHcMix { norm: upload_vec(g, "output_hc_norm.weight", up)?, down: upload_one(g, "output_hc_down.weight", up)?, up: upload_one(g, "output_hc_up.weight", up)?, inject: false }),
+            None => None,
+        };
+        let ple_table = match cfg.ple.as_ref() {
+            Some(pl) => {
+                let t = g.tensor("per_layer_token_embd.weight").ok_or("missing per_layer_token_embd.weight")?;
+                let path = g.file_of(t);
+                let file = std::fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+                let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("cannot map {}: {e}", path.display()))?;
+                Some(PleTable { map, offset: t.offset, bytes: t.n_bytes, ty: t.ty, rows: t.dims[1] as usize, cols: t.dims[0] as usize, cfg: pl.clone() })
+            }
+            None => None,
+        };
         up.finish()?;
         // Everything read through the model's map while loading is in GPU memory now; left alone, those pages
         // stay in this process's working set (the whole trunk, and more), a second copy that RAM is too short
         // for beside the CPU's experts and other programs. Out of the working set they become file cache:
         // reused first when memory is short, read again from the file if anything touches them later.
         let ws_loaded = os::page_faults().1;
-        os::release(&[(g.mmap.as_ptr() as usize, g.mmap.len())]);
+        os::release(&g.shards().iter().map(|sh| (sh.mmap.as_ptr() as usize, sh.mmap.len())).collect::<Vec<_>>());
         let hadamard = folding.map(|f| f.h);
-        let model = GpuModel { output_norm, rope_freqs, cfg, k, embd, output, layers, moe, cache: Default::default(), prefill_shared, device, int8_q8: false, iq_scratch, lora_t: None, lora: None, hadamard, _fold_signs: fold_signs, _weights: up.arena.take() };
+        let model = GpuModel { output_norm, rope_freqs, cfg, k, embd, output, layers, moe, cache: Default::default(), prefill_shared, device, int8_q8: false, iq_scratch, lora_t: None, lora: None, hadamard, _fold_signs: fold_signs, hc_head, ple_table, _weights: up.arena.take() };
         if std::env::var_os("GHOST_INFER_LOAD_TIMES").is_some() {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
             eprintln!(
@@ -8506,10 +8908,10 @@ impl GpuModel {
         let (k, c) = (&self.k, &self.cfg);
         // (folded weights need the f32 norm: their input is transformed before it is quantised)
         if self.dp4a_path(parts, n, s) && parts.iter().all(|(m, _)| m.fold.is_none()) {
-            k.launch(k.rmsnorm_q8, (n as u32, 1), 1024, 0, &[Arg::P(s.x.ptr), Arg::P(norm.ptr), Arg::P(s.xq.ptr), Arg::P(s.xd.ptr), Arg::P(s.xsum.ptr), Arg::I(c.dim as i32), Arg::F(c.norm_eps)])?;
+            k.launch(k.rmsnorm_q8, (n as u32, 1), 1024, 0, &[Arg::P(s.x.ptr), Arg::P(norm.ptr), Arg::P(s.xq.ptr), Arg::P(s.xd.ptr), Arg::P(s.xsum.ptr), Arg::I(c.dim as i32), Arg::F(self.block_eps())])?;
             return self.matmul_dp4a(parts, out, out_stride, n, false, s);
         }
-        k.launch(k.rmsnorm, (n as u32, 1), 256, 0, &[Arg::P(s.x.ptr), Arg::P(norm.ptr), Arg::P(s.xb.ptr), Arg::I(c.dim as i32), Arg::F(c.norm_eps)])?;
+        k.launch(k.rmsnorm, (n as u32, 1), 256, 0, &[Arg::P(s.x.ptr), Arg::P(norm.ptr), Arg::P(s.xb.ptr), Arg::I(c.dim as i32), Arg::F(self.block_eps())])?;
         self.matmul(parts, s.xb.ptr, out, out_stride, n, false, s)
     }
 
@@ -8521,7 +8923,7 @@ impl GpuModel {
             return self.norm_matmul(norm, parts, out, out_stride, n, s);
         }
         let (k, c) = (&self.k, &self.cfg);
-        k.launch(k.rmsnorm, (n as u32, 1), 256, 0, &[Arg::P(s.x.ptr), Arg::P(norm.ptr), Arg::P(s.xb.ptr), Arg::I(c.dim as i32), Arg::F(c.norm_eps)])?;
+        k.launch(k.rmsnorm, (n as u32, 1), 256, 0, &[Arg::P(s.x.ptr), Arg::P(norm.ptr), Arg::P(s.xb.ptr), Arg::I(c.dim as i32), Arg::F(self.block_eps())])?;
         self.matmul(parts, s.xb.ptr, out, out_stride, n, false, s)?;
         loras.iter().try_for_each(|p| self.lora_apply(p, s.xb.ptr, out, out_stride, n))
     }
@@ -8884,6 +9286,13 @@ impl GpuModel {
             let ids: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
             self.k.h2d(s.tokens.ptr, &ids)?;
         }
+        // Qwen4: the batch's n-gram rows, gathered here for the PLE layer (its graph copies them over)
+        if self.ple_table.is_some() {
+            if tokens.is_empty() {
+                return Err("Qwen4's n-gram layer needs token ids, not vectors".into());
+            }
+            self.ple_gather(tokens, s)?;
+        }
         if let Embd::Host { map, offset, bytes, ty, rows, cols } = &self.embd {
             if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= *rows) {
                 return Err(format!("token id {bad} out of range"));
@@ -8979,7 +9388,7 @@ impl GpuModel {
             // every row normed first, into s.xb, where each token's step reads its own and where the shared
             // expert reads them all afterwards
             let k = &self.k;
-            k.launch(k.rmsnorm, (n as u32, 1), 256, 0, &[Arg::P(s.x.ptr), Arg::P(layer.ffn_norm.ptr), Arg::P(s.xb.ptr), Arg::I(self.cfg.dim as i32), Arg::F(self.cfg.norm_eps)])?;
+            k.launch(k.rmsnorm, (n as u32, 1), 256, 0, &[Arg::P(s.x.ptr), Arg::P(layer.ffn_norm.ptr), Arg::P(s.xb.ptr), Arg::I(self.cfg.dim as i32), Arg::F(self.block_eps())])?;
             for r in 0..n {
                 self.moe_ffn_rows(l, layer, 1, r, n, s, false)?;
             }
@@ -9002,11 +9411,12 @@ impl GpuModel {
     /// input normed (s.xb, and as int8 for the cached experts) and the router's logits after it. The step's
     /// moe_ffn_rows then runs with `pre_done`.
     fn moe_pre(&self, l: usize, layer: &GpuLayer, s: &GpuSession) -> Result<(), String> {
+        self.hc_before_ffn(layer, 1, s)?;
         let (c, k) = (&self.cfg, &self.k);
         let cache = self.cache.borrow();
         let cache = cache.as_ref().ok_or("the expert cache is not made yet")?;
         // rmsnorm and rmsnorm_q8 as one launch (each one's arithmetic)
-        k.launch(k.rmsnorm_both, (1, 1), 1024, 0, &[Arg::P(s.x.ptr), Arg::P(layer.ffn_norm.ptr), Arg::P(s.xb.ptr), Arg::P(s.xq.ptr), Arg::P(s.xd.ptr), Arg::P(s.xsum.ptr), Arg::I(c.dim as i32), Arg::F(c.norm_eps)])?;
+        k.launch(k.rmsnorm_both, (1, 1), 1024, 0, &[Arg::P(s.x.ptr), Arg::P(layer.ffn_norm.ptr), Arg::P(s.xb.ptr), Arg::P(s.xq.ptr), Arg::P(s.xd.ptr), Arg::P(s.xsum.ptr), Arg::I(c.dim as i32), Arg::F(self.block_eps())])?;
         let ne = c.n_experts;
         k.launch(k.router_logits1, (ne.div_ceil(2) as u32, 1), 64, 0, &[Arg::P(s.xb.ptr), Arg::P(cache.routers[l].ptr), Arg::P(s.xb.ptr + (c.dim * 4) as u64), Arg::I(c.dim as i32), Arg::I(ne as i32)])
     }
@@ -9031,10 +9441,10 @@ impl GpuModel {
         }
         let on_gpu = n == 1 && cache.cacheable[l] && cache.slots() > 0;
         if !per_row && !pre_done {
-            k.launch(k.rmsnorm, (n as u32, 1), 256, 0, &[Arg::P(x), Arg::P(layer.ffn_norm.ptr), Arg::P(s.xb.ptr), Arg::I(dim as i32), Arg::F(c.norm_eps)])?;
+            k.launch(k.rmsnorm, (n as u32, 1), 256, 0, &[Arg::P(x), Arg::P(layer.ffn_norm.ptr), Arg::P(s.xb.ptr), Arg::I(dim as i32), Arg::F(self.block_eps())])?;
         }
         if on_gpu && !pre_done {
-            k.launch(k.rmsnorm_q8, (1, 1), 1024, 0, &[Arg::P(x), Arg::P(layer.ffn_norm.ptr), Arg::P(s.xq.ptr), Arg::P(s.xd.ptr), Arg::P(s.xsum.ptr), Arg::I(dim as i32), Arg::F(c.norm_eps)])?;
+            k.launch(k.rmsnorm_q8, (1, 1), 1024, 0, &[Arg::P(x), Arg::P(layer.ffn_norm.ptr), Arg::P(s.xq.ptr), Arg::P(s.xd.ptr), Arg::P(s.xsum.ptr), Arg::I(dim as i32), Arg::F(self.block_eps())])?;
         }
         // one token's router logits come from the GPU, right after the normalised row (s.xb holds a batch)
         let ne = c.n_experts;
@@ -9128,7 +9538,8 @@ impl GpuModel {
                         k.launch(k.moe_down_iq2, (dim.div_ceil(8) as u32, count as u32), 256, 0, &[Arg::P(tab), Arg::I(count as i32), Arg::P(s.xq.ptr), Arg::P(s.xd.ptr), Arg::P(out), Arg::I(dim as i32), Arg::I(ffn as i32), Arg::I(fmt)])
                     }
                     None => {
-                        k.launch(k.moe_gate_up_q3k, (ex.rows.div_ceil(8) as u32, (2 * count) as u32), 256, 0, &[Arg::P(tab), Arg::P(s.xq.ptr), Arg::P(s.xd.ptr), Arg::P(s.xsum.ptr), Arg::P(s.gu.ptr), Arg::I(ffn as i32), Arg::I(dim as i32)])?;
+                        let gate_up = if ex.ty == GgmlType::Q2K { k.moe_gate_up_q2k } else { k.moe_gate_up_q3k };
+                        k.launch(gate_up, (ex.rows.div_ceil(8) as u32, (2 * count) as u32), 256, 0, &[Arg::P(tab), Arg::P(s.xq.ptr), Arg::P(s.xd.ptr), Arg::P(s.xsum.ptr), Arg::P(s.gu.ptr), Arg::I(ffn as i32), Arg::I(dim as i32)])?;
                         k.launch(k.silu_q8, ((ffn / 4).div_ceil(256) as u32, count as u32), 256, 0, &silu)?;
                         let down = if moe.tensors[l][2].ty == GgmlType::Q5K { k.moe_down_q5k } else { k.moe_down_q4k };
                         k.launch(down,(dim.div_ceil(8) as u32, count as u32), 256, 0, &[Arg::P(tab), Arg::I(count as i32), Arg::P(s.xq.ptr), Arg::P(s.xd.ptr), Arg::P(s.xsum.ptr), Arg::P(out), Arg::I(dim as i32), Arg::I(ffn as i32)])
@@ -9144,7 +9555,7 @@ impl GpuModel {
                 a.check(unsafe { (a.f.cuEventSynchronize)(cache.miss_event) }, "GPU-only experts wait")?;
                 let short = ram_short();
                 let bytes = cache.scratch_bytes;
-                let (gate_bytes, raw_fmt, hosts) = (cache.gate_bytes[l], iq2_fmt(&moe.tensors[l]).is_some(), cache.miss_host.clone());
+                let (gate_bytes, raw_fmt, hosts) = (cache.gate_bytes[l], pack_of(&moe.tensors[l]), cache.miss_host.clone());
                 let done: Vec<Result<usize, String>> = {
                     use rayon::prelude::*;
                     misses
@@ -9157,12 +9568,12 @@ impl GpuModel {
                                 return Ok(ExpertCache::pack_parts(ex.gate.data, ex.up.data, ex.down.data, gate_bytes, raw_fmt, buf));
                             }
                             // RAM near the floor: read from the file, past the working set
-                            let [g, u, d] = moe.tensors[l].map(|t| (t.offset + e * t.stride, t.stride));
+                            let [g, u, d] = moe.tensors[l].map(|t| (t.offset + e * t.stride, t.stride, t.shard));
                             let mut raw = vec![0u8; g.1 + u.1 + d.1];
                             let (gb, rest) = raw.split_at_mut(g.1);
                             let (ub, db) = rest.split_at_mut(u.1);
-                            for (dst, (at, _)) in [(gb, g), (ub, u), (db, d)] {
-                                read_exact_at(&moe.file, dst, at as u64)?;
+                            for (dst, (at, _, sh)) in [(gb, g), (ub, u), (db, d)] {
+                                read_exact_at(&moe.files[sh], dst, at as u64)?;
                             }
                             let (gate, rest) = raw.split_at(g.1);
                             let (up, down) = rest.split_at(u.1);
@@ -9177,7 +9588,7 @@ impl GpuModel {
                 if nk > 0 {
                     // the hidden state's Q8 took the input's place (silu_q8): the input again, from x (unchanged
                     // until the experts' sums are added)
-                    k.launch(k.rmsnorm_q8, (1, 1), 1024, 0, &[Arg::P(x), Arg::P(layer.ffn_norm.ptr), Arg::P(s.xq.ptr), Arg::P(s.xd.ptr), Arg::P(s.xsum.ptr), Arg::I(dim as i32), Arg::F(c.norm_eps)])?;
+                    k.launch(k.rmsnorm_q8, (1, 1), 1024, 0, &[Arg::P(x), Arg::P(layer.ffn_norm.ptr), Arg::P(s.xq.ptr), Arg::P(s.xd.ptr), Arg::P(s.xsum.ptr), Arg::I(dim as i32), Arg::F(self.block_eps())])?;
                 }
                 group(s.moe_tab.ptr + MISS_TAB as u64, misses.len(), nk)?;
                 a.check(unsafe { (a.f.cuEventRecord)(cache.miss_event, k.stream) }, "event record")?;
@@ -9267,7 +9678,7 @@ impl GpuModel {
         if waited.as_millis() >= 20 {
             PROGRESS.waited_on_disk(waited.as_millis() as u64);
         }
-        k.launch(k.rmsnorm, (n as u32, 1), 256, 0, &[Arg::P(s.x.ptr), Arg::P(layer.ffn_norm.ptr), Arg::P(s.xb.ptr), Arg::I(dim as i32), Arg::F(c.norm_eps)])?;
+        k.launch(k.rmsnorm, (n as u32, 1), 256, 0, &[Arg::P(s.x.ptr), Arg::P(layer.ffn_norm.ptr), Arg::P(s.xb.ptr), Arg::I(dim as i32), Arg::F(self.block_eps())])?;
         k.launch(k.router_logits, (n as u32, 1), 256, (dim * 4) as u32, &[Arg::P(s.xb.ptr), Arg::P(cache.routers[l].ptr), Arg::P(s.gu.ptr), Arg::I(dim as i32), Arg::I(ne as i32)])?;
         let mut guard = s.moe.borrow_mut();
         let h = &mut *guard;
@@ -9372,11 +9783,127 @@ impl GpuModel {
             &[Arg::P(s.gu.ptr), Arg::I(stride as i32), Arg::I((cd + vd) as i32), Arg::P(d.dt_bias.ptr), Arg::P(d.a.ptr), Arg::P(s.h.ptr), Arg::I(dc.k_heads as i32), Arg::I(dc.v_heads as i32), Arg::I(dc.head as i32), Arg::F(qscale), Arg::F(c.norm_eps), Arg::I(dc.tiled as i32)],
         )?;
         k.launch(k.delta_scan, (dc.v_heads as u32, (dc.head / 32) as u32), 32, 0, &[Arg::P(s.gu.ptr), Arg::I(stride as i32), Arg::P(s.h.ptr), Arg::P(state), Arg::P(s.att.ptr), Arg::I(n as i32), Arg::I(dc.k_heads as i32), Arg::I(dc.v_heads as i32), Arg::I(dc.tiled as i32)])?;
-        k.launch(k.delta_norm, (n as u32, dc.v_heads as u32), dc.head as u32, 0, &[Arg::P(s.att.ptr), Arg::P(s.gu.ptr), Arg::I(stride as i32), Arg::I(cd as i32), Arg::P(d.norm.ptr), Arg::I(dc.v_heads as i32), Arg::I(dc.head as i32), Arg::F(c.norm_eps)])
+        k.launch(k.delta_norm, (n as u32, dc.v_heads as u32), dc.head as u32, 0, &[Arg::P(s.att.ptr), Arg::P(s.gu.ptr), Arg::I(stride as i32), Arg::I(cd as i32), Arg::P(d.norm.ptr), Arg::I(dc.v_heads as i32), Arg::I(dc.head as i32), Arg::F(c.norm_eps), Arg::I(dc.gate_sigmoid as i32)])
     }
 
     /// Layer l's feed-forward, added to s.x.
+    /// The block norms' eps: negative for Qwen4, whose blocks get their input normed by the mixers (the norm
+    /// kernels then pass it through, times the ones its norm weights are).
+    fn block_eps(&self) -> f32 {
+        if self.cfg.hc.is_some() { -1.0 } else { self.cfg.norm_eps }
+    }
+
+    /// A mixer over `n` tokens' streams (from `xhc`) into `out` (n x dim): the block's input; with inject, its
+    /// scatter weights' logits into hcb.inj and the input kept in hcb.keep (hc_combine takes it back out).
+    fn hc_mix(&self, mix: &GpuHcMix, h: &crate::qwen4::Hc, xhc: u64, n: usize, out: u64, s: &GpuSession) -> Result<(), String> {
+        let (k, c) = (&self.k, &self.cfg);
+        let hb = s.hcb.as_ref().ok_or("no hyper-connection buffers")?;
+        let (dim, wide, lr) = (c.dim, h.count * c.dim, h.low_rank);
+        k.launch(k.hc_norm, ((n * h.count) as u32, 1), 256, 0, &[Arg::P(xhc), Arg::P(mix.norm.ptr), Arg::P(hb.xn.ptr), Arg::I(dim as i32), Arg::I(h.count as i32), Arg::F(c.norm_eps)])?;
+        self.matmul_one(&mix.down, hb.xn.ptr, hb.li.ptr, n, false, s)?;
+        k.launch(k.hc_lo, (n as u32, 1), 256, 0, &[Arg::P(hb.li.ptr), Arg::I(mix.down.rows as i32), Arg::P(hb.lo.ptr), Arg::P(hb.inj.ptr), Arg::I(lr as i32), Arg::I(h.count as i32), Arg::I(mix.inject as i32)])?;
+        self.matmul_one(&mix.up, hb.lo.ptr, hb.gate.ptr, n, false, s)?;
+        let _ = wide;
+        k.launch(k.hc_out, (dim.div_ceil(256) as u32, n as u32), 256, 0, &[Arg::P(hb.xn.ptr), Arg::P(hb.gate.ptr), Arg::P(out), Arg::P(if mix.inject { hb.keep.ptr } else { 0 }), Arg::I(dim as i32), Arg::I(h.count as i32)])
+    }
+
+    /// The last block's output (s.x minus the input it was given) into the streams.
+    fn hc_combine(&self, h: &crate::qwen4::Hc, n: usize, s: &GpuSession) -> Result<(), String> {
+        let (k, dim) = (&self.k, self.cfg.dim);
+        let hb = s.hcb.as_ref().ok_or("no hyper-connection buffers")?;
+        k.launch(k.hc_combine, (dim.div_ceil(256) as u32, n as u32), 256, 0, &[Arg::P(hb.xhc.ptr), Arg::P(s.x.ptr), Arg::P(hb.keep.ptr), Arg::P(hb.inj.ptr), Arg::I(dim as i32), Arg::I(h.count as i32)])
+    }
+
+    /// Qwen4, before a layer's attention: the streams start from the embedding (layer 0) or take the last
+    /// feed-forward's output; the PLE layer adds its n-gram embedding; then the mixer puts the input in s.x.
+    fn hc_before_attn(&self, l: usize, layer: &GpuLayer, n: usize, s: &GpuSession) -> Result<(), String> {
+        let (Some(h), Some(mix)) = (self.cfg.hc, &layer.hc) else { return Ok(()) };
+        let (k, dim) = (&self.k, self.cfg.dim);
+        let hb = s.hcb.as_ref().ok_or("no hyper-connection buffers")?;
+        if l == 0 {
+            k.launch(k.hc_init, (dim.div_ceil(256) as u32, n as u32), 256, 0, &[Arg::P(hb.xhc.ptr), Arg::P(s.x.ptr), Arg::I(dim as i32), Arg::I(h.count as i32)])?;
+        } else {
+            self.hc_combine(&h, n, s)?;
+        }
+        if let (Some(pl), Some(table)) = (&layer.ple, &self.ple_table) {
+            self.ple_apply(pl, table, &h, n, s)?;
+        }
+        self.hc_mix(&mix[0], &h, hb.xhc.ptr, n, s.x.ptr, s)
+    }
+
+    /// Qwen4, before a layer's feed-forward: the attention's output into the streams, then the mixer.
+    fn hc_before_ffn(&self, layer: &GpuLayer, n: usize, s: &GpuSession) -> Result<(), String> {
+        let (Some(h), Some(mix)) = (self.cfg.hc, &layer.hc) else { return Ok(()) };
+        let hb = s.hcb.as_ref().ok_or("no hyper-connection buffers")?;
+        self.hc_combine(&h, n, s)?;
+        self.hc_mix(&mix[1], &h, hb.xhc.ptr, n, s.x.ptr, s)
+    }
+
+    /// The PLE layer on the GPU: the batch's gathered rows (put in hcb.emb_host by ple_gather) copied over,
+    /// their key and value, the gate, the convolution with its history, and the history moved on.
+    fn ple_apply(&self, pl: &GpuPle, table: &PleTable, h: &crate::qwen4::Hc, n: usize, s: &GpuSession) -> Result<(), String> {
+        let (k, c, a) = (&self.k, &self.cfg, api()?);
+        let hb = s.hcb.as_ref().ok_or("no hyper-connection buffers")?;
+        let p = &table.cfg;
+        let (dim, wide, width, hist) = (c.dim, h.count * c.dim, p.heads() * p.head_dim, p.hist());
+        a.check(unsafe { (a.f.cuMemcpyHtoDAsync_v2)(hb.emb.ptr, hb.emb_host.ptr as *const c_void, 4 * n * width, k.stream) }, "n-gram rows to the GPU")?;
+        self.matmul_one(&pl.key, hb.emb.ptr, hb.key.ptr, n, false, s)?;
+        self.matmul_one(&pl.value, hb.emb.ptr, hb.value.ptr, n, false, s)?;
+        k.launch(k.ple_gate, ((n * h.count) as u32, 1), 256, 0, &[Arg::P(hb.key.ptr), Arg::P(hb.xhc.ptr), Arg::P(hb.value.ptr), Arg::P(pl.norm_key.ptr), Arg::P(pl.norm_query.ptr), Arg::P(pl.norm_conv.ptr), Arg::P(hb.gated.ptr), Arg::P(hb.normed.ptr), Arg::I(dim as i32), Arg::I(h.count as i32), Arg::F(c.norm_eps)])?;
+        let state = s.ple_state(c);
+        k.launch(k.ple_conv, (wide.div_ceil(256) as u32, n as u32), 256, 0, &[Arg::P(hb.xhc.ptr), Arg::P(hb.gated.ptr), Arg::P(hb.normed.ptr), Arg::P(state), Arg::P(pl.conv.ptr), Arg::I(wide as i32), Arg::I(p.kernel as i32), Arg::I(p.ngram as i32), Arg::I(hist as i32)])?;
+        k.launch(k.ple_hist, (wide.div_ceil(256) as u32, hist as u32), 256, 0, &[Arg::P(hb.normed.ptr), Arg::P(state), Arg::P(hb.tmp.ptr), Arg::I(n as i32), Arg::I(wide as i32), Arg::I(hist as i32)])?;
+        let count = hist * wide;
+        k.launch(k.ple_keep, (count.div_ceil(256) as u32, 1), 256, 0, &[Arg::P(hb.tmp.ptr), Arg::P(state), Arg::I(count as i32), Arg::P(s.tokens.ptr), Arg::I(n as i32), Arg::I((p.ngram - 1) as i32)])
+    }
+
+    /// The batch's n-gram rows, gathered on the CPU into the pinned buffer ple_apply copies from: each token's
+    /// hash with the tokens before it (from the session's PLE state, read back first).
+    fn ple_gather(&self, tokens: &[u32], s: &GpuSession) -> Result<(), String> {
+        let (Some(table), Some(hb)) = (&self.ple_table, &s.hcb) else { return Ok(()) };
+        let p = &table.cfg;
+        let c = &self.cfg;
+        let wide = c.hc.map_or(0, |h| h.count) * c.dim;
+        let prev_n = p.ngram - 1;
+        let mut prev = vec![0f32; prev_n];
+        self.k.d2h(&mut prev, s.ple_state(c) + (4 * p.hist() * wide) as u64)?;
+        let width = p.heads() * p.head_dim;
+        let n = tokens.len();
+        let emb = unsafe { std::slice::from_raw_parts_mut(hb.emb_host.ptr as *mut f32, n * width) };
+        let m = crate::quant::Matrix { data: &table.map[table.offset..table.offset + table.bytes], ty: table.ty, rows: table.rows, cols: table.cols };
+        let before = |b: usize, back: usize| -> Option<u32> {
+            if back <= b {
+                Some(tokens[b - back])
+            } else {
+                let v = prev[prev_n - (back - b)];
+                (v > 0.0).then(|| v as u32 - 1)
+            }
+        };
+        for b in 0..n {
+            let mut ctx = vec![tokens[b] as u64; p.ngram];
+            let mut cut = false;
+            for (st, cv) in ctx.iter_mut().enumerate().skip(1) {
+                let t = if cut { None } else { before(b, st) };
+                cut = cut || t.is_none_or(|t| t == p.eos);
+                *cv = if cut { p.eos as u64 } else { t.unwrap() as u64 };
+            }
+            for order in 2..=p.ngram {
+                let mut mixed = ctx[0].wrapping_mul(p.mult[0]);
+                for j in 1..order {
+                    mixed ^= ctx[j].wrapping_mul(p.mult[j]);
+                }
+                for gi in 0..p.per_gram {
+                    let hh = (order - 2) * p.per_gram + gi;
+                    let row = (mixed % p.vocab[hh] + p.offsets[hh]) as usize;
+                    m.row_f32(row, &mut emb[b * width + hh * p.head_dim..b * width + (hh + 1) * p.head_dim]);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn ffn(&self, l: usize, layer: &GpuLayer, n: usize, s: &GpuSession) -> Result<(), String> {
+        self.hc_before_ffn(layer, n, s)?;
         match &layer.ffn {
             GpuFfn::Dense { gate_up, down } => self.swiglu_lora(gate_up, down, &layer.ffn_norm, &layer.lora, n, s),
             GpuFfn::Moe { .. } => {
@@ -9761,7 +10288,8 @@ impl GpuModel {
                     let logits = sess.xb.ptr + (dim * 4) as u64;
                     let rows = moe.tensors[l][0].rows;
                     k.launch(k.moe_topk, (1, 1), 256, 0, &[Arg::P(logits), Arg::I(ne as i32), Arg::I(top as i32), Arg::P(tab + (l * ne * 8) as u64), Arg::P(gb), Arg::P(ptrs), Arg::P(nkp), Arg::P(sess.xb.ptr), Arg::I(dim as i32), Arg::P(back)])?;
-                    k.launch(k.moe_gate_up_q3k_n, (rows.div_ceil(8) as u32, (2 * top) as u32), 256, 0, &[Arg::P(ptrs), Arg::P(nkp), Arg::P(sess.xq.ptr), Arg::P(sess.xd.ptr), Arg::P(sess.xsum.ptr), Arg::P(sess.gu.ptr), Arg::I(ffn as i32), Arg::I(dim as i32)])?;
+                    let gate_up = if moe.tensors[l][0].ty == GgmlType::Q2K { k.moe_gate_up_q2k_n } else { k.moe_gate_up_q3k_n };
+                    k.launch(gate_up, (rows.div_ceil(8) as u32, (2 * top) as u32), 256, 0, &[Arg::P(ptrs), Arg::P(nkp), Arg::P(sess.xq.ptr), Arg::P(sess.xd.ptr), Arg::P(sess.xsum.ptr), Arg::P(sess.gu.ptr), Arg::I(ffn as i32), Arg::I(dim as i32)])?;
                     k.launch(k.silu_q8_n, ((ffn / 4).div_ceil(256) as u32, top as u32), 256, 0, &[Arg::P(sess.gu.ptr), Arg::P(sess.xq.ptr), Arg::P(sess.xd.ptr), Arg::P(sess.xsum.ptr), Arg::I(ffn as i32), Arg::P(nkp)])?;
                     k.launch(down, (dim.div_ceil(if half { 16 } else { 8 }) as u32, top as u32), 256, 0, &[Arg::P(ptrs), Arg::P(nkp), Arg::P(sess.xq.ptr), Arg::P(sess.xd.ptr), Arg::P(sess.xsum.ptr), Arg::P(sess.h.ptr), Arg::I(dim as i32), Arg::I(ffn as i32)])?;
                     // the shared expert's matmuls now, while the CPU works (its sum goes in at the next graph's head)
@@ -9900,6 +10428,7 @@ impl GpuModel {
 
     /// Layer `l`'s attention (latent, Gated DeltaNet or full), its output projection added to s.x.
     fn layer_attn(&self, l: usize, layer: &GpuLayer, n: usize, s: &GpuSession, posp: u64, fixed_split: bool) -> Result<(), String> {
+        self.hc_before_attn(l, layer, n, s)?;
         let c = &self.cfg;
         let hd = c.head_dim;
         let k = &self.k;
@@ -10014,7 +10543,14 @@ impl GpuModel {
                 // Hidden: the last token's normed state only (left in s.xb)
                 let rows = if matches!(want, Out::Last | Out::Hidden) { 1 } else { n };
                 let first = s.x.at((n - rows) * dim * 4);
-                k.launch(k.rmsnorm, (rows as u32, 1), 256, 0, &[Arg::P(first), Arg::P(self.output_norm.ptr), Arg::P(s.xb.ptr), Arg::I(dim as i32), Arg::F(c.norm_eps)])?;
+                match (&self.hc_head, c.hc, &s.hcb) {
+                    // Qwen4: the last layer's output into the streams, then the head's mixer is the output norm
+                    (Some(head), Some(h), Some(hb)) => {
+                        self.hc_combine(&h, n, s)?;
+                        self.hc_mix(head, &h, hb.xhc.at((n - rows) * h.count * dim * 4), rows, s.xb.ptr, s)?;
+                    }
+                    _ => k.launch(k.rmsnorm, (rows as u32, 1), 256, 0, &[Arg::P(first), Arg::P(self.output_norm.ptr), Arg::P(s.xb.ptr), Arg::I(dim as i32), Arg::F(c.norm_eps)])?,
+                }
                 if want == Out::Hidden {
                     return Ok(());
                 }
@@ -10050,7 +10586,51 @@ enum Input<'a> {
     Vectors(&'a [f32]),
 }
 
+/// Qwen4's per-session buffers: the streams, the mixers' scratch, and the PLE layer's.
+struct HcBufs {
+    xhc: DeviceBuf,
+    keep: DeviceBuf,
+    inj: DeviceBuf,
+    xn: DeviceBuf,
+    li: DeviceBuf,
+    lo: DeviceBuf,
+    gate: DeviceBuf,
+    emb: DeviceBuf,
+    emb_host: HostBuf,
+    key: DeviceBuf,
+    value: DeviceBuf,
+    gated: DeviceBuf,
+    normed: DeviceBuf,
+    tmp: DeviceBuf,
+}
+
+impl HcBufs {
+    fn new(cfg: &Config, h: &crate::qwen4::Hc, n: usize) -> Result<HcBufs, String> {
+        let wide = h.count * cfg.dim;
+        let emb = cfg.ple.as_ref().map_or(1, |p| p.heads() * p.head_dim);
+        let hist = cfg.ple.as_ref().map_or(1, |p| p.hist());
+        let f = |count: usize| DeviceBuf::alloc(4 * count.max(1));
+        Ok(HcBufs {
+            xhc: f(n * wide)?,
+            keep: f(n * cfg.dim)?,
+            inj: f(n * h.count)?,
+            xn: f(n * wide)?,
+            li: f(n * (h.low_rank + h.count))?,
+            lo: f(n * h.low_rank)?,
+            gate: f(n * wide)?,
+            emb: f(n * emb)?,
+            emb_host: HostBuf::alloc(4 * n * emb)?,
+            key: f(if cfg.ple.is_some() { n * wide } else { 1 })?,
+            value: f(if cfg.ple.is_some() { n * cfg.dim } else { 1 })?,
+            gated: f(if cfg.ple.is_some() { n * wide } else { 1 })?,
+            normed: f(if cfg.ple.is_some() { n * wide } else { 1 })?,
+            tmp: f(if cfg.ple.is_some() { hist * wide } else { 1 })?,
+        })
+    }
+}
+
 pub struct GpuSession {
+    hcb: Option<HcBufs>,
     pub pos: usize,
     pub ctx: usize, // the most positions it may hold
     cap: usize,     // the positions its caches hold now (ctx, unless it grows: session_grows)
@@ -10268,6 +10848,10 @@ impl GpuSession {
             v_cache: LayerCache::new(v_row, cfg.n_attn_layers(), cap)?,
             k_scale: LayerCache::new(ks_row, cfg.n_attn_layers(), cap)?,
             v_scale: LayerCache::new(vs_row, cfg.n_attn_layers(), cap)?,
+            hcb: match cfg.hc {
+                Some(h) => Some(HcBufs::new(cfg, &h, if one_row { 1 } else { max_batch(cfg) })?),
+                None => None,
+            },
             delta: match Self::delta_bytes(cfg) {
                 0 => None,
                 bytes => {
@@ -10327,7 +10911,19 @@ impl GpuSession {
 
     /// Bytes of every DeltaNet layer's states (0 for other models).
     fn delta_bytes(cfg: &Config) -> usize {
-        cfg.delta.map_or(0, |d| 4 * (cfg.n_layers - cfg.n_attn_layers()) * (d.conv_len() + d.state_len()))
+        cfg.delta.map_or(0, |d| 4 * (cfg.n_layers - cfg.n_attn_layers()) * (d.conv_len() + d.state_len())) + 4 * Self::ple_floats(cfg)
+    }
+
+    /// Qwen4's PLE state, after the DeltaNet ones (snapshots, saves and parking copy it with them): the
+    /// convolution's history and the tokens before the next one (see qwen4::Ple::state_len).
+    fn ple_floats(cfg: &Config) -> usize {
+        cfg.ple.as_ref().map_or(0, |p| p.state_len(cfg.hc.map_or(0, |h| h.count) * cfg.dim))
+    }
+
+    /// Where the PLE state starts in the DeltaNet buffer.
+    fn ple_state(&self, cfg: &Config) -> u64 {
+        let d = cfg.delta.unwrap();
+        self.delta.as_ref().unwrap().at(4 * (cfg.n_layers - cfg.n_attn_layers()) * (d.conv_len() + d.state_len()))
     }
 
     /// DeltaNet layer `slot`'s convolution state and recurrent state.
@@ -10495,10 +11091,11 @@ impl GpuSession {
         let (q_dim, kv_dim) = (cfg.n_heads * cfg.head_dim, cfg.n_kv_heads * cfg.head_dim);
         // qwen3next: DeltaNet's [q k v | z | ba] rows and gated attention's [q | gate] ones go through s.gu, its
         // outputs (value heads) through s.att, its gates and the attention gates through s.h
-        let d = cfg.delta.unwrap_or(crate::model::Delta { k_heads: 0, v_heads: 0, head: 0, conv: 0, every: 1, tiled: false });
+        let d = cfg.delta.unwrap_or(crate::model::Delta { k_heads: 0, v_heads: 0, head: 0, conv: 0, every: 1, tiled: false, gate_sigmoid: false });
         let gu = (2 * cfg.ffn_dim).max(d.conv_dim() + d.value_dim() + 2 * d.v_heads).max(if cfg.attn_gated { 2 * q_dim + 2 * kv_dim } else { 0 });
         let att = q_dim.max(d.value_dim());
-        let widest = cfg.dim.max(att).max(cfg.ffn_dim);
+        // (Qwen4's mixers read all hc streams of a token: hc * dim wide)
+        let widest = cfg.dim.max(att).max(cfg.ffn_dim).max(cfg.hc.map_or(0, |h| h.count * cfg.dim));
         // split attention runs at most SPLIT_MAX_BATCH tokens at a time, with slices of >= 32 positions
         let slices = SPLIT_MAX_BATCH * ctx.div_ceil(32);
         [

@@ -68,7 +68,7 @@ impl Maya1 {
             let e = g.tensor("token_embd.weight").cloned().ok_or("maya1: no token_embd.weight")?;
             let rows = e.dims[1] as usize;
             let row_bytes = e.n_bytes / rows;
-            let head = crate::gguf::TensorInfo { name: "output.weight".into(), dims: vec![e.dims[0], (rows - AUDIO_FROM as usize) as u64], ty: e.ty, offset: e.offset + AUDIO_FROM as usize * row_bytes, n_bytes: (rows - AUDIO_FROM as usize) * row_bytes };
+            let head = crate::gguf::TensorInfo { name: "output.weight".into(), dims: vec![e.dims[0], (rows - AUDIO_FROM as usize) as u64], ty: e.ty, shard: e.shard, offset: e.offset + AUDIO_FROM as usize * row_bytes, n_bytes: (rows - AUDIO_FROM as usize) * row_bytes };
             g.tensors.push(head);
             g.metadata.insert("ghost.embd_on_host".into(), crate::gguf::Value::Bool(true));
             cfg.vocab = rows - AUDIO_FROM as usize;
