@@ -9816,6 +9816,71 @@ impl GpuModel {
     }
 
     /// Layer l's feed-forward, added to s.x.
+    /// `ghost-infer gpubench <model>` (Qwen4): GPU time of a one-token step's parts, each repeated with CUDA
+    /// events around it (no host work in between): a mixer, a combine, a DeltaNet layer's and an attention
+    /// layer's token mixer, the shared expert, the output.
+    pub fn gpu_bench(&self, s: &mut GpuSession) -> Result<(), String> {
+        let (a, k) = (api()?, &self.k);
+        let (Some(h), Some(hb)) = (self.cfg.hc, &s.hcb) else { return Err("gpubench: Qwen4 only".into()) };
+        let ev = || -> Result<Ptr, String> {
+            let mut e: Ptr = std::ptr::null_mut();
+            a.check(unsafe { (a.f.cuEventCreate)(&mut e, 0) }, "event")?;
+            Ok(e)
+        };
+        let (e0, e1) = (ev()?, ev()?);
+        // some real streams to start from: token 0's embedding
+        k.h2d(s.tokens.ptr, &[9419i32])?;
+        k.h2d(s.pos_dev.ptr, &[0i32])?;
+        self.embed(1, s)?;
+        k.launch(k.hc_init, (self.cfg.dim.div_ceil(256) as u32, 1), 256, 0, &[Arg::P(hb.xhc.ptr), Arg::P(s.x.ptr), Arg::I(self.cfg.dim as i32), Arg::I(h.count as i32)])?;
+        let time = |name: &str, f: &dyn Fn() -> Result<(), String>| -> Result<f64, String> {
+            f()?; // warm
+            let reps = 200;
+            a.check(unsafe { (a.f.cuEventRecord)(e0, k.stream) }, "record")?;
+            for _ in 0..reps {
+                f()?;
+            }
+            a.check(unsafe { (a.f.cuEventRecord)(e1, k.stream) }, "record")?;
+            a.check(unsafe { (a.f.cuEventSynchronize)(e1) }, "sync")?;
+            let mut ms = 0f32;
+            a.check(unsafe { (a.f.cuEventElapsedTime)(&mut ms, e0, e1) }, "elapsed")?;
+            let us = 1000.0 * ms as f64 / reps as f64;
+            eprintln!("  {name:<34} {us:>8.1} us");
+            Ok(us)
+        };
+        let l_delta = (0..self.layers.len()).find(|&l| self.cfg.recurrent(l)).unwrap();
+        let l_attn = (0..self.layers.len()).find(|&l| !self.cfg.recurrent(l)).unwrap();
+        let ld = &self.layers[l_delta];
+        let la = &self.layers[l_attn];
+        let mix = ld.hc.as_ref().unwrap();
+        let ss = &*s;
+        eprintln!("one token, GPU time per call:");
+        let m = time("hc mixer (before a block)", &|| self.hc_mix(&mix[0], &h, hb.xhc.ptr, 1, ss.x.ptr, ss))?;
+        {
+            let (kk, c, mx) = (&self.k, &self.cfg, &mix[0]);
+            let (dim, lr) = (c.dim, h.low_rank);
+            time("  hc_norm", &|| kk.launch(kk.hc_norm, (h.count as u32, 1), 256, 0, &[Arg::P(hb.xhc.ptr), Arg::P(mx.norm.ptr), Arg::P(hb.xn.ptr), Arg::I(dim as i32), Arg::I(h.count as i32), Arg::F(c.norm_eps)]))?;
+            time(&format!("  down matmul {}x{} {:?}", mx.down.rows, mx.down.cols, mx.down.fmt as i32), &|| self.matmul_one(&mx.down, hb.xn.ptr, hb.li.ptr, 1, false, ss))?;
+            time("  hc_lo", &|| kk.launch(kk.hc_lo, (1, 1), 256, 0, &[Arg::P(hb.li.ptr), Arg::I(mx.down.rows as i32), Arg::P(hb.lo.ptr), Arg::P(hb.inj.ptr), Arg::I(lr as i32), Arg::I(h.count as i32), Arg::I(1)]))?;
+            time(&format!("  up matmul {}x{}", mx.up.rows, mx.up.cols), &|| self.matmul_one(&mx.up, hb.lo.ptr, hb.gate.ptr, 1, false, ss))?;
+            time("  hc_out", &|| kk.launch(kk.hc_out, (dim.div_ceil(256) as u32, 1), 256, 0, &[Arg::P(hb.xn.ptr), Arg::P(hb.gate.ptr), Arg::P(ss.xb.ptr), Arg::P(hb.keep.ptr), Arg::I(dim as i32), Arg::I(h.count as i32)]))?;
+            let q = &ld.delta.as_ref().unwrap().proj;
+            let parts: Vec<(&GpuMatrix, usize)> = q.iter().map(|(m, o)| (m, *o)).collect();
+            time(&format!("  (DeltaNet in-projection {} rows)", parts.iter().map(|p| p.0.rows).sum::<usize>()), &|| self.norm_matmul(&ld.attn_norm, &parts, ss.gu.ptr, parts.iter().map(|p| p.0.rows).sum(), 1, ss))?;
+        }
+        let c = time("hc combine", &|| self.hc_combine(&h, 1, ss))?;
+        let d = time("DeltaNet token mixer + ssm_out", &|| self.layer_attn(l_delta, ld, 1, ss, ss.pos_dev.ptr, true).map(|_| ()))?;
+        let at = time("attention + attn_output", &|| self.layer_attn(l_attn, la, 1, ss, ss.pos_dev.ptr, true).map(|_| ()))?;
+        let sh = 0.0;
+        let sx = time("shared expert", &|| self.moe_shared(ld, 1, ss))?;
+        let o = time("output (head mixer + logits)", &|| self.output(1, ss, Out::Last))?;
+        let n = self.layers.len() as f64;
+        eprintln!("per token, approx: mixers+combines {:.2} ms, DeltaNet {:.2} ms, attention {:.2} ms, shared experts {:.2} ms, output {:.2} ms",
+            n * (2.0 * m + 2.0 * c) / 1000.0, (n * 0.75) * d / 1000.0, (n * 0.25) * at / 1000.0, n * sx / 1000.0, o / 1000.0);
+        let _ = sh;
+        Ok(())
+    }
+
     /// The block norms' eps: negative for Qwen4, whose blocks get their input normed by the mixers (the norm
     /// kernels then pass it through, times the ones its norm weights are).
     fn block_eps(&self) -> f32 {

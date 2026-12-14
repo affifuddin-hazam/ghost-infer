@@ -222,6 +222,11 @@ fn main() -> ExitCode {
         Some("meta") if rest.len() == 2 => meta(&PathBuf::from(&rest[0]), &rest[1]),
         Some("dequant") if rest.len() == 3 || (rest.len() == 4 && rest[3] == "--unfold") => dequant(&PathBuf::from(&rest[0]), &rest[1], &rest[2], rest.len() == 4),
         Some("tokenize") if rest.len() == 2 => tokenize(&PathBuf::from(&rest[0]), &rest[1]),
+        Some("gpubench") if rest.len() == 1 => Gguf::open(&PathBuf::from(&rest[0])).and_then(|g| {
+            let m = cuda::GpuModel::load(&g, Config::from_gguf(&g)?)?;
+            let mut s = cuda::GpuSession::new(&m.cfg, 256)?;
+            m.gpu_bench(&mut s)
+        }),
         Some("q2kcheck") if rest.len() == 2 => Gguf::open(&PathBuf::from(&rest[0])).and_then(|g| cuda::q2k_selftest(&g, &rest[1])),
         // the same tokens read at once and one by one after a shorter prompt: their last logits must agree
         Some("stepcheck") if rest.len() == 3 => rest[2].parse().map_err(|e| format!("steps: {e}")).and_then(|k| stepcheck(&PathBuf::from(&rest[0]), &rest[1], k)),

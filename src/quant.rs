@@ -86,6 +86,7 @@ pub struct QuantizedBatch {
     scales: Vec<f32>,
     quants: Vec<i8>,
     sums: Vec<i32>, // per block: sum of its int8 values (K-quant "min" terms need it)
+    sums16: Vec<i32>, // per 16 values: their sum (Q2_K's mins, one per 16 values)
 }
 
 impl QuantizedBatch {
@@ -101,8 +102,11 @@ impl QuantizedBatch {
         self.scales.resize(x.len() / QK8_0, 0.0);
         self.quants.resize(x.len(), 0);
         self.sums.resize(x.len() / QK8_0, 0);
-        for (((chunk, q), d_out), s_out) in x.chunks_exact(QK8_0).zip(self.quants.chunks_exact_mut(QK8_0)).zip(&mut self.scales).zip(&mut self.sums) {
-            (*d_out, *s_out) = quantize_block(chunk, q);
+        self.sums16.resize(x.len() / 16, 0);
+        for ((((chunk, q), d_out), s_out), s16) in x.chunks_exact(QK8_0).zip(self.quants.chunks_exact_mut(QK8_0)).zip(&mut self.scales).zip(&mut self.sums).zip(self.sums16.chunks_exact_mut(2)) {
+            let (d, lo, hi) = quantize_block(chunk, q);
+            (*d_out, *s_out) = (d, lo + hi);
+            (s16[0], s16[1]) = (lo, hi);
         }
     }
 
@@ -113,6 +117,16 @@ impl QuantizedBatch {
         self.scales.resize(n * cols / QK8_0, 0.0);
         self.quants.resize(n * cols, 0);
         self.sums.resize(n * cols / QK8_0, 0);
+        self.sums16.resize(n * cols / 16, 0);
+    }
+
+    /// Block `u`'s quantisation (filled block by block): its scale and its two halves' sums.
+    #[inline]
+    fn set_block(&mut self, u: usize, (d, lo, hi): (f32, i32, i32)) {
+        self.scales[u] = d;
+        self.sums[u] = lo + hi;
+        self.sums16[2 * u] = lo;
+        self.sums16[2 * u + 1] = hi;
     }
 
     fn row(&self, b: usize) -> (&[f32], &[i8]) {
@@ -127,23 +141,23 @@ impl QuantizedBatch {
 
     fn row3(&self, b: usize) -> XRow<'_> {
         let nb = self.cols / QK8_0;
-        XRow { d: &self.scales[b * nb..(b + 1) * nb], q: &self.quants[b * self.cols..(b + 1) * self.cols], s: &self.sums[b * nb..(b + 1) * nb] }
+        XRow { d: &self.scales[b * nb..(b + 1) * nb], q: &self.quants[b * self.cols..(b + 1) * self.cols], s: &self.sums[b * nb..(b + 1) * nb], s16: &self.sums16[2 * b * nb..2 * (b + 1) * nb] }
     }
 }
 
-/// One block of 32 values to int8: returns its scale and the sum of its int8 values.
+/// One block of 32 values to int8: returns its scale and the sums of its two halves' int8 values.
 #[inline]
-fn quantize_block(x: &[f32], q: &mut [i8]) -> (f32, i32) {
+fn quantize_block(x: &[f32], q: &mut [i8]) -> (f32, i32, i32) {
     let amax = x.iter().fold(0f32, |m, v| m.max(v.abs()));
     let d = amax / 127.0;
     let inv = if d != 0.0 { 1.0 / d } else { 0.0 };
-    let mut sum = 0i32;
-    for (qv, v) in q.iter_mut().zip(x) {
+    let mut sum = [0i32; 2];
+    for (i, (qv, v)) in q.iter_mut().zip(x).enumerate() {
         *qv = (v * inv).round() as i8;
-        sum += *qv as i32;
+        sum[i >> 4] += *qv as i32;
     }
     // the scale goes through f16 like ggml's, so results line up with reference engines
-    (f16_to_f32(f32_to_f16(d)), sum)
+    (f16_to_f32(f32_to_f16(d)), sum[0], sum[1])
 }
 
 /// One quantised activation row: per-32 scales, int8 values, per-32 sums of the values.
@@ -152,6 +166,8 @@ pub struct XRow<'a> {
     d: &'a [f32],
     q: &'a [i8],
     s: &'a [i32],
+    /// per 16 values: their sum (Q2_K's mins)
+    s16: &'a [i32],
 }
 
 /// Lets parallel tasks write disjoint parts of one output buffer.
@@ -699,34 +715,56 @@ mod kernels {
     }
 
     /// Q2_K with AVX2: per 32 activations, the 2-bit values (unsigned, as maddubs wants) against them with the two
-    /// 16-value scales by 16-bit lane, and the two mins against the activations' sums the same way.
+    /// 16-value scales by 16-bit lane; the mins once per super-block, against the activations' per-16 sums (each
+    /// times its block's scale), sixteen at a time.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn q2k_row_avx2<const N: usize>(w: &[u8], xs: [super::XRow; N]) -> [f32; N] {
         use std::arch::x86_64::*;
         let m3 = _mm256_set1_epi8(3);
-        let ones = _mm256_set1_epi8(1);
+        let m4 = _mm_set1_epi8(0x0f);
+        // which 16-bit lanes take which scale: lanes 0..7 the first 16 values' (byte 2j), 8..15 the second's (2j + 1)
+        let pick: [__m256i; 4] = std::array::from_fn(|j| {
+            let (a, b) = (2 * j as i8, 2 * j as i8 + 1);
+            _mm256_setr_epi8(a, -1, a, -1, a, -1, a, -1, a, -1, a, -1, a, -1, a, -1, b, -1, b, -1, b, -1, b, -1, b, -1, b, -1, b, -1, b, -1)
+        });
         let mut acc = [[_mm256_setzero_ps(); 2]; N];
         let mut mins = [_mm256_setzero_ps(); N];
         for (sb, blk) in w.chunks_exact(Q2K_BYTES).enumerate() {
             _mm_prefetch::<_MM_HINT_T0>(blk.as_ptr().wrapping_add(2 * Q2K_BYTES) as *const i8);
             let (d, dmin) = (read_f16(&blk[80..]), read_f16(&blk[82..]));
-            let sc = &blk[..16];
+            let sc = unsafe { _mm_loadu_si128(blk.as_ptr() as *const __m128i) };
+            let scales = _mm_and_si128(sc, m4);
+            // mins: 16 bytes to two vectors of 8 floats, against the activations' per-16 sums (times their scale)
+            let mn8 = _mm_and_si128(_mm_srli_epi16(sc, 4), m4);
+            let mlo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(mn8));
+            let mhi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(mn8, 8)));
+            for (mn, x) in mins.iter_mut().zip(xs.iter()) {
+                // per 16 values of this super-block: sum * its block's scale (blocks of 32: two sums each)
+                let s16 = unsafe { std::slice::from_raw_parts(x.s16.as_ptr().add(16 * sb), 16) };
+                let dx = unsafe { std::slice::from_raw_parts(x.d.as_ptr().add(8 * sb), 8) };
+                let dxv = unsafe { _mm256_loadu_ps(dx.as_ptr()) };
+                // scales of blocks 0..3 for sums 0..7 and of blocks 4..7 for sums 8..15, each block's twice
+                let dlo = _mm256_permutevar8x32_ps(dxv, _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3));
+                let dhi = _mm256_permutevar8x32_ps(dxv, _mm256_setr_epi32(4, 4, 5, 5, 6, 6, 7, 7));
+                let slo = _mm256_mul_ps(_mm256_cvtepi32_ps(unsafe { _mm256_loadu_si256(s16.as_ptr() as *const __m256i) }), dlo);
+                let shi = _mm256_mul_ps(_mm256_cvtepi32_ps(unsafe { _mm256_loadu_si256(s16.as_ptr().add(8) as *const __m256i) }), dhi);
+                let t = _mm256_fmadd_ps(mhi, shi, _mm256_mul_ps(mlo, slo));
+                *mn = _mm256_fmadd_ps(_mm256_set1_ps(dmin), t, *mn);
+            }
+            // the scales of both 128-value halves as 16-bit lanes in both 128-bit halves of a vector
+            let sc2 = _mm256_set_m128i(scales, scales);
             for n in 0..2 {
                 let q = unsafe { _mm256_loadu_si256(blk.as_ptr().add(16 + 32 * n) as *const __m256i) };
+                let half = if n == 0 { sc2 } else { _mm256_set_m128i(_mm_srli_si128(scales, 8), _mm_srli_si128(scales, 8)) };
                 for j in 0..4 {
                     let lo = _mm256_and_si256(_mm256_srl_epi16(q, _mm_cvtsi32_si128(2 * j as i32)), m3);
-                    let (s0, s1) = (sc[8 * n + 2 * j], sc[8 * n + 2 * j + 1]);
-                    let s16 = _mm256_set_m128i(_mm_set1_epi16((s1 & 0x0f) as i16), _mm_set1_epi16((s0 & 0x0f) as i16));
-                    let m16 = _mm256_set_m128i(_mm_set1_epi16((s1 >> 4) as i16), _mm_set1_epi16((s0 >> 4) as i16));
+                    let s16 = _mm256_shuffle_epi8(half, pick[j]);
                     let xb = sb * 8 + 4 * n + j;
-                    for ((a, mn), x) in acc.iter_mut().zip(mins.iter_mut()).zip(xs.iter()) {
+                    for (a, x) in acc.iter_mut().zip(xs.iter()) {
                         let xv = unsafe { _mm256_loadu_si256(x.q.as_ptr().add(xb * QK8_0) as *const __m256i) };
-                        let dx = x.d[xb];
                         let p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(lo, xv), s16);
-                        let m32 = _mm256_madd_epi16(_mm256_maddubs_epi16(ones, xv), m16);
-                        a[j & 1] = _mm256_fmadd_ps(_mm256_set1_ps(dx * d), _mm256_cvtepi32_ps(p32), a[j & 1]);
-                        *mn = _mm256_fmadd_ps(_mm256_set1_ps(dx * dmin), _mm256_cvtepi32_ps(m32), *mn);
+                        a[j & 1] = _mm256_fmadd_ps(_mm256_set1_ps(x.d[xb] * d), _mm256_cvtepi32_ps(p32), a[j & 1]);
                     }
                 }
             }
@@ -1207,10 +1245,12 @@ pub fn experts_one(experts: &[(Matrix, Matrix, Matrix, f32)], x: &[f32], acc: &m
             }
         });
         // the hidden activations quantised here (a microsecond), in 32-value blocks as before
-        for (u, (hv, q)) in sc.h.chunks_exact(QK8_0).zip(sc.hq.quants.chunks_exact_mut(QK8_0)).enumerate() {
-            let (d, s) = quantize_block(hv, q);
-            sc.hq.scales[u] = d;
-            sc.hq.sums[u] = s;
+        let mut blocks = Vec::with_capacity(sc.h.len() / QK8_0);
+        for (hv, q) in sc.h.chunks_exact(QK8_0).zip(sc.hq.quants.chunks_exact_mut(QK8_0)) {
+            blocks.push(quantize_block(hv, q));
+        }
+        for (u, b) in blocks.into_iter().enumerate() {
+            sc.hq.set_block(u, b);
         }
     }
     {
@@ -1273,10 +1313,12 @@ pub fn experts_situ(experts: &[SituExpert], x: &[f32], acc: &mut [f32], sc: &mut
                 unsafe { *h.at(u) = beta * (g / beta).tanh() / (1.0 + (-g).exp()) * lb * (v / lb).tanh() };
             }
         });
-        for (u, (hv, q)) in sc.h.chunks_exact(QK8_0).zip(sc.hq.quants.chunks_exact_mut(QK8_0)).enumerate() {
-            let (d, s) = quantize_block(hv, q);
-            sc.hq.scales[u] = d;
-            sc.hq.sums[u] = s;
+        let mut blocks = Vec::with_capacity(sc.h.len() / QK8_0);
+        for (hv, q) in sc.h.chunks_exact(QK8_0).zip(sc.hq.quants.chunks_exact_mut(QK8_0)) {
+            blocks.push(quantize_block(hv, q));
+        }
+        for (u, b) in blocks.into_iter().enumerate() {
+            sc.hq.set_block(u, b);
         }
     }
     {
@@ -1416,10 +1458,12 @@ pub fn experts_situ_batch(picks: &[Vec<SituExpert>], xs: &[f32], acc: &mut [f32]
         });
         bp(1, &tp);
         let tp = std::time::Instant::now();
-        for (u, (hv, q)) in sc.h.chunks_exact(QK8_0).zip(sc.hq.quants.chunks_exact_mut(QK8_0)).enumerate() {
-            let (d, s) = quantize_block(hv, q);
-            sc.hq.scales[u] = d;
-            sc.hq.sums[u] = s;
+        let mut blocks = Vec::with_capacity(sc.h.len() / QK8_0);
+        for (hv, q) in sc.h.chunks_exact(QK8_0).zip(sc.hq.quants.chunks_exact_mut(QK8_0)) {
+            blocks.push(quantize_block(hv, q));
+        }
+        for (u, b) in blocks.into_iter().enumerate() {
+            sc.hq.set_block(u, b);
         }
         bp(2, &tp);
     }
@@ -1625,13 +1669,19 @@ mod tests {
                         blk[0..2].copy_from_slice(&f32_to_f16(0.01).to_le_bytes());
                         blk[2..4].copy_from_slice(&f32_to_f16(0.004).to_le_bytes());
                     }
+                    GgmlType::Q2K => {
+                        blk[80..82].copy_from_slice(&f32_to_f16(0.01).to_le_bytes());
+                        blk[82..84].copy_from_slice(&f32_to_f16(0.004).to_le_bytes());
+                    }
                     _ => blk[108..110].copy_from_slice(&f32_to_f16(0.01).to_le_bytes()),
                 }
             }
             d
         };
-        let store: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = (0..n).map(|_| (make(GgmlType::Q3K, hidden, dim), make(GgmlType::Q3K, hidden, dim), make(GgmlType::Q4K, dim, hidden))).collect();
-        let ex = |i: usize| (Matrix { data: &store[i].0, ty: GgmlType::Q3K, rows: hidden, cols: dim }, Matrix { data: &store[i].1, ty: GgmlType::Q3K, rows: hidden, cols: dim }, Matrix { data: &store[i].2, ty: GgmlType::Q4K, rows: dim, cols: hidden }, 0.5f32);
+        // GHOST_TEST_GATE=q2k: Qwen4's Q2_K gate and up
+        let gty = if std::env::var("GHOST_TEST_GATE").is_ok_and(|v| v == "q2k") { GgmlType::Q2K } else { GgmlType::Q3K };
+        let store: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = (0..n).map(|_| (make(gty, hidden, dim), make(gty, hidden, dim), make(GgmlType::Q4K, dim, hidden))).collect();
+        let ex = |i: usize| (Matrix { data: &store[i].0, ty: gty, rows: hidden, cols: dim }, Matrix { data: &store[i].1, ty: gty, rows: hidden, cols: dim }, Matrix { data: &store[i].2, ty: GgmlType::Q4K, rows: dim, cols: hidden }, 0.5f32);
         let x: Vec<f32> = (0..dim).map(|i| ((i * 37 % 97) as f32 - 48.0) * 0.03).collect();
         let mut acc = vec![0f32; dim];
         let mut sc = ExpertScratch::default();
