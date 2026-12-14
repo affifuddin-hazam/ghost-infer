@@ -4392,9 +4392,12 @@ __global__ void hc_cnq(float* __restrict__ xhc, const float* __restrict__ y, con
 // against silu(li / hc) in f32, their gates, and out[i] = mean over s of xn[s][i] * sigmoid(gate_s) (also kept);
 // the inject weights (li's last hc / hc) by block 0. Q8 up rows of lr (a multiple of 256) values. grid (dim / 8, n)
 __global__ void hc_up_out(const signed char* __restrict__ wq, const float* __restrict__ wd, const float* __restrict__ li, int li_rows, int lr,
-                          const float* __restrict__ xn, float* __restrict__ out, float* __restrict__ keep, float* __restrict__ inj, int inject, int dim, int hc) {
-    // the low rank through silu once per block, in shared memory
-    extern __shared__ float lo[];
+                          const float* __restrict__ xn, float* __restrict__ out, float* __restrict__ keep, float* __restrict__ inj, int inject, int dim, int hc,
+                          float* __restrict__ out2, signed char* __restrict__ xq, float* __restrict__ xd, int* __restrict__ xsum) {
+    // the low rank through silu once per block, in shared memory (after the 32 outputs' slots)
+    extern __shared__ float smem[];
+    float* res = smem;
+    float* lo = smem + 32;
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int b = blockIdx.y;
     const float* l = li + (size_t)b * li_rows;
@@ -4405,34 +4408,57 @@ __global__ void hc_up_out(const signed char* __restrict__ wq, const float* __res
     if (inject && blockIdx.x == 0 && threadIdx.x < hc) inj[b * hc + threadIdx.x] = l[lr + threadIdx.x] / hc;
     __syncthreads();
     int i = blockIdx.x * (blockDim.x >> 5) + warp;
-    if (i >= dim) return;
-    // all hc rows' loads first, then their sums (HC_MAX streams at most)
-    float acc[4] = {0.f, 0.f, 0.f, 0.f};
-    for (int c0 = 0; c0 < lr; c0 += 256) {
-        int c = c0 + 8 * lane;
-        float4 la = *reinterpret_cast<const float4*>(lo + c), lb = *reinterpret_cast<const float4*>(lo + c + 4);
-        #pragma unroll
-        for (int st = 0; st < 4; st++) {
-            if (st < hc) {
-                size_t row = (size_t)st * dim + i;
-                int2 p = *reinterpret_cast<const int2*>(wq + row * lr + c);
-                float d = wd[row * (lr >> 5) + (c >> 5)];
-                float part = (float)(signed char)(p.x) * la.x + (float)(signed char)(p.x >> 8) * la.y + (float)(signed char)(p.x >> 16) * la.z + (float)(signed char)(p.x >> 24) * la.w
-                           + (float)(signed char)(p.y) * lb.x + (float)(signed char)(p.y >> 8) * lb.y + (float)(signed char)(p.y >> 16) * lb.z + (float)(signed char)(p.y >> 24) * lb.w;
-                acc[st] += d * part;
+    float o = 0.f;
+    if (i < dim) {
+        // all hc rows' loads first, then their sums (4 streams at most)
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int c0 = 0; c0 < lr; c0 += 256) {
+            int c = c0 + 8 * lane;
+            float4 la = *reinterpret_cast<const float4*>(lo + c), lb = *reinterpret_cast<const float4*>(lo + c + 4);
+            #pragma unroll
+            for (int st = 0; st < 4; st++) {
+                if (st < hc) {
+                    size_t row = (size_t)st * dim + i;
+                    int2 p = *reinterpret_cast<const int2*>(wq + row * lr + c);
+                    float d = wd[row * (lr >> 5) + (c >> 5)];
+                    float part = (float)(signed char)(p.x) * la.x + (float)(signed char)(p.x >> 8) * la.y + (float)(signed char)(p.x >> 16) * la.z + (float)(signed char)(p.x >> 24) * la.w
+                               + (float)(signed char)(p.y) * lb.x + (float)(signed char)(p.y >> 8) * lb.y + (float)(signed char)(p.y >> 16) * lb.z + (float)(signed char)(p.y >> 24) * lb.w;
+                    acc[st] += d * part;
+                }
             }
         }
-    }
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1)
         #pragma unroll
-        for (int st = 0; st < 4; st++) acc[st] += __shfl_xor_sync(0xffffffff, acc[st], o);
-    if (lane == 0) {
-        float o = 0.f;
+        for (int off = 16; off > 0; off >>= 1)
+            #pragma unroll
+            for (int st = 0; st < 4; st++) acc[st] += __shfl_xor_sync(0xffffffff, acc[st], off);
         for (int st = 0; st < hc && st < 4; st++) o += xn[((size_t)b * hc + st) * dim + i] / (1.f + __expf(-acc[st]));
         o /= hc;
-        out[(size_t)b * dim + i] = o;
-        if (keep) keep[(size_t)b * dim + i] = o;
+        if (lane == 0) {
+            out[(size_t)b * dim + i] = o;
+            if (keep) keep[(size_t)b * dim + i] = o;
+            if (out2) out2[(size_t)b * dim + i] = o;
+            res[warp] = o;
+        }
+    }
+    // the block's 32 outputs as one int8 block (as rmsnorm_q8 quantises an input it passes through)
+    if (xq && blockDim.x == 1024) {
+        __syncthreads();
+        if (warp == 0) {
+            int i0 = blockIdx.x * 32;
+            float v = i0 + lane < dim ? res[lane] : 0.f;
+            float amax = fabsf(v);
+            for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, off));
+            float dd = amax / 127.f;
+            float inv = dd != 0.f ? 1.f / dd : 0.f;
+            int q = (int)roundf(v * inv);
+            int sm = q;
+            for (int off = 16; off > 0; off >>= 1) sm += __shfl_xor_sync(0xffffffff, sm, off);
+            if (i0 + lane < dim) xq[(size_t)b * dim + i0 + lane] = (signed char)q;
+            if (lane == 0) {
+                xd[(size_t)b * (dim >> 5) + blockIdx.x] = dd;
+                xsum[(size_t)b * (dim >> 5) + blockIdx.x] = sm;
+            }
+        }
     }
 }
 
@@ -9019,9 +9045,13 @@ impl GpuModel {
         let (k, c) = (&self.k, &self.cfg);
         // (folded weights need the f32 norm: their input is transformed before it is quantised)
         if self.dp4a_path(parts, n, s) && parts.iter().all(|(m, _)| m.fold.is_none()) {
-            k.launch(k.rmsnorm_q8, (n as u32, 1), 1024, 0, &[Arg::P(s.x.ptr), Arg::P(norm.ptr), Arg::P(s.xq.ptr), Arg::P(s.xd.ptr), Arg::P(s.xsum.ptr), Arg::I(c.dim as i32), Arg::F(self.block_eps())])?;
+            // (Qwen4: the mixer left the block's input in int8 already, and its norm passes it through)
+            if !s.xq_ready.replace(false) {
+                k.launch(k.rmsnorm_q8, (n as u32, 1), 1024, 0, &[Arg::P(s.x.ptr), Arg::P(norm.ptr), Arg::P(s.xq.ptr), Arg::P(s.xd.ptr), Arg::P(s.xsum.ptr), Arg::I(c.dim as i32), Arg::F(self.block_eps())])?;
+            }
             return self.matmul_dp4a(parts, out, out_stride, n, false, s);
         }
+        s.xq_ready.set(false);
         k.launch(k.rmsnorm, (n as u32, 1), 256, 0, &[Arg::P(s.x.ptr), Arg::P(norm.ptr), Arg::P(s.xb.ptr), Arg::I(c.dim as i32), Arg::F(self.block_eps())])?;
         self.matmul(parts, s.xb.ptr, out, out_stride, n, false, s)
     }
@@ -9534,7 +9564,10 @@ impl GpuModel {
         let cache = self.cache.borrow();
         let cache = cache.as_ref().ok_or("the expert cache is not made yet")?;
         // rmsnorm and rmsnorm_q8 as one launch (each one's arithmetic)
-        k.launch(k.rmsnorm_both, (1, 1), 1024, 0, &[Arg::P(s.x.ptr), Arg::P(layer.ffn_norm.ptr), Arg::P(s.xb.ptr), Arg::P(s.xq.ptr), Arg::P(s.xd.ptr), Arg::P(s.xsum.ptr), Arg::I(c.dim as i32), Arg::F(self.block_eps())])?;
+        // (Qwen4: the mixer left the input in f32 at s.xb and in int8, and the norm passes it through)
+        if !s.xq_ready.replace(false) {
+            k.launch(k.rmsnorm_both, (1, 1), 1024, 0, &[Arg::P(s.x.ptr), Arg::P(layer.ffn_norm.ptr), Arg::P(s.xb.ptr), Arg::P(s.xq.ptr), Arg::P(s.xd.ptr), Arg::P(s.xsum.ptr), Arg::I(c.dim as i32), Arg::F(self.block_eps())])?;
+        }
         let ne = c.n_experts;
         k.launch(k.router_logits1, (ne.div_ceil(2) as u32, 1), 64, 0, &[Arg::P(s.xb.ptr), Arg::P(cache.routers[l].ptr), Arg::P(s.xb.ptr + (c.dim * 4) as u64), Arg::I(c.dim as i32), Arg::I(ne as i32)])
     }
@@ -9953,7 +9986,7 @@ impl GpuModel {
             time("  hc_cnq", &|| kk.launch(kk.hc_cnq, (h.count as u32, 1), 512, 0, &[Arg::P(hb.xhc.ptr), Arg::P(ss.x.ptr), Arg::P(hb.keep.ptr), Arg::P(hb.inj.ptr), Arg::I(1), Arg::P(mx.norm.ptr), Arg::P(hb.xn.ptr), Arg::P(ss.xq.ptr), Arg::P(ss.xd.ptr), Arg::P(ss.xsum.ptr), Arg::I(dim as i32), Arg::I(h.count as i32), Arg::F(c.norm_eps)]))?;
             time("  down dp4a", &|| self.matmul_dp4a(&[(&mx.down, 0)], hb.li.ptr, mx.down.rows, 1, false, ss))?;
             let wd = mx.up.d.as_ref().unwrap().ptr;
-            time("  hc_up_out", &|| kk.launch(kk.hc_up_out, (dim.div_ceil(8) as u32, 1), 256, (4 * h.low_rank) as u32, &[Arg::P(mx.up.q.ptr), Arg::P(wd), Arg::P(hb.li.ptr), Arg::I(mx.down.rows as i32), Arg::I(h.low_rank as i32), Arg::P(hb.xn.ptr), Arg::P(ss.x.ptr), Arg::P(hb.keep.ptr), Arg::P(hb.inj.ptr), Arg::I(1), Arg::I(dim as i32), Arg::I(h.count as i32)]))?;
+            time("  hc_up_out", &|| kk.launch(kk.hc_up_out, (dim.div_ceil(32) as u32, 1), 1024, (4 * (h.low_rank + 32)) as u32, &[Arg::P(mx.up.q.ptr), Arg::P(wd), Arg::P(hb.li.ptr), Arg::I(mx.down.rows as i32), Arg::I(h.low_rank as i32), Arg::P(hb.xn.ptr), Arg::P(ss.x.ptr), Arg::P(hb.keep.ptr), Arg::P(hb.inj.ptr), Arg::I(1), Arg::I(dim as i32), Arg::I(h.count as i32), Arg::P(ss.xb.ptr), Arg::P(ss.xq.ptr), Arg::P(ss.xd.ptr), Arg::P(ss.xsum.ptr)]))?;
             time("  (empty-ish launch: hc_lo)", &|| kk.launch(kk.hc_lo, (1, 1), 32, 0, &[Arg::P(hb.li.ptr), Arg::I(mx.down.rows as i32), Arg::P(hb.lo.ptr), Arg::P(hb.inj.ptr), Arg::I(h.low_rank as i32), Arg::I(h.count as i32), Arg::I(0)]))?;
         }
         {
@@ -9995,6 +10028,7 @@ impl GpuModel {
         if self.hc_fused_ok(mix, n, s) {
             return self.hc_mix_fused(mix, h, xhc, n, out, combine, s);
         }
+        s.xq_ready.set(false);
         if combine {
             self.hc_combine(h, n, s)?;
         }
@@ -10032,7 +10066,7 @@ impl GpuModel {
             && mix.down.fmt == Fmt::Q8
             && mix.up.fmt == Fmt::Q8
             && mix.up.cols % 256 == 0
-            && self.cfg.hc.is_some_and(|h| h.count <= 4 && h.low_rank * 4 <= 48 << 10)
+            && self.cfg.hc.is_some_and(|h| h.count <= 4 && (h.low_rank + 32) * 4 <= 48 << 10)
             && self.dp4a_path(&[(&mix.down, 0)], n, s)
     }
 
@@ -10052,13 +10086,35 @@ impl GpuModel {
         )?;
         self.matmul_dp4a(&[(&mix.down, 0)], hb.li.ptr, mix.down.rows, n, false, s)?;
         let wd = mix.up.d.as_ref().ok_or("a Q8 matrix without its scales")?.ptr;
+        // a block's input (out = s.x) also in f32 at s.xb and as int8 for its first matmul: its pass-through norm
+        // is then skipped (s.xq_ready); the head's mixer (into s.xb) needs neither
+        let block_in = out == s.x.ptr && dim % 32 == 0;
         k.launch(
             k.hc_up_out,
-            (dim.div_ceil(8) as u32, n as u32),
-            256,
-            (4 * lr) as u32,
-            &[Arg::P(mix.up.q.ptr), Arg::P(wd), Arg::P(hb.li.ptr), Arg::I(mix.down.rows as i32), Arg::I(lr as i32), Arg::P(hb.xn.ptr), Arg::P(out), Arg::P(if mix.inject { hb.keep.ptr } else { 0 }), Arg::P(hb.inj.ptr), Arg::I(mix.inject as i32), Arg::I(dim as i32), Arg::I(h.count as i32)],
-        )
+            (dim.div_ceil(32) as u32, n as u32),
+            1024,
+            (4 * (lr + 32)) as u32,
+            &[
+                Arg::P(mix.up.q.ptr),
+                Arg::P(wd),
+                Arg::P(hb.li.ptr),
+                Arg::I(mix.down.rows as i32),
+                Arg::I(lr as i32),
+                Arg::P(hb.xn.ptr),
+                Arg::P(out),
+                Arg::P(if mix.inject { hb.keep.ptr } else { 0 }),
+                Arg::P(hb.inj.ptr),
+                Arg::I(mix.inject as i32),
+                Arg::I(dim as i32),
+                Arg::I(h.count as i32),
+                Arg::P(if block_in { s.xb.ptr } else { 0 }),
+                Arg::P(if block_in { s.xq.ptr } else { 0 }),
+                Arg::P(s.xd.ptr),
+                Arg::P(s.xsum.ptr),
+            ],
+        )?;
+        s.xq_ready.set(block_in);
+        Ok(())
     }
 
     /// The last block's output (s.x minus the input it was given) into the streams.
@@ -10900,6 +10956,9 @@ impl HcBufs {
 
 pub struct GpuSession {
     hcb: Option<HcBufs>,
+    /// Qwen4: the fused mixer left the next block's input in s.xq (and s.xb), so its pass-through norm is skipped;
+    /// cleared by whatever reads it next
+    xq_ready: std::cell::Cell<bool>,
     pub pos: usize,
     pub ctx: usize, // the most positions it may hold
     cap: usize,     // the positions its caches hold now (ctx, unless it grows: session_grows)
@@ -11120,6 +11179,7 @@ impl GpuSession {
             v_cache: LayerCache::new(v_row, cfg.n_attn_layers(), cap)?,
             k_scale: LayerCache::new(ks_row, cfg.n_attn_layers(), cap)?,
             v_scale: LayerCache::new(vs_row, cfg.n_attn_layers(), cap)?,
+            xq_ready: Default::default(),
             hcb: match cfg.hc {
                 Some(h) => Some(HcBufs::new(cfg, &h, if one_row { 1 } else { max_batch(cfg) })?),
                 None => None,
