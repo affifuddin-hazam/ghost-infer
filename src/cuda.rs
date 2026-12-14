@@ -9313,7 +9313,11 @@ impl GpuModel {
             if tokens.is_empty() {
                 return Err("Qwen4's n-gram layer needs token ids, not vectors".into());
             }
+            let tg = moe_stats_on().then(Instant::now);
             self.ple_gather(tokens, s)?;
+            if let Some(t) = tg {
+                moe_stat(MS_NGRAM, t.elapsed().as_nanos() as u64);
+            }
         }
         if let Embd::Host { map, offset, bytes, ty, rows, cols } = &self.embd {
             if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= *rows) {
@@ -9921,6 +9925,10 @@ impl GpuModel {
                 (v > 0.0).then(|| v as u32 - 1)
             }
         };
+        // every row first (heads in order, token by token), then all their pages asked for at once and read
+        // in parallel: they are scattered over a 10 GB table, mostly on disk, and one by one each waited for its own read
+        let heads = p.heads();
+        let mut rows = Vec::with_capacity(n * heads);
         for b in 0..n {
             let mut ctx = vec![tokens[b] as u64; p.ngram];
             let mut cut = false;
@@ -9936,11 +9944,15 @@ impl GpuModel {
                 }
                 for gi in 0..p.per_gram {
                     let hh = (order - 2) * p.per_gram + gi;
-                    let row = (mixed % p.vocab[hh] + p.offsets[hh]) as usize;
-                    m.row_f32(row, &mut emb[b * width + hh * p.head_dim..b * width + (hh + 1) * p.head_dim]);
+                    rows.push((mixed % p.vocab[hh] + p.offsets[hh]) as usize);
                 }
             }
         }
+        let row_bytes = table.bytes / table.rows;
+        let base = table.map.as_ptr() as usize + table.offset;
+        os::prefetch(&rows.iter().map(|&r| (base + r * row_bytes, row_bytes)).collect::<Vec<_>>());
+        use rayon::prelude::*;
+        emb.par_chunks_mut(p.head_dim).zip(rows.par_iter()).for_each(|(out, &r)| m.row_f32(r, out));
         Ok(())
     }
 
@@ -11325,9 +11337,10 @@ const MOE_GPU_MIN_BATCH: usize = 32;
 /// GHOST_INFER_MOE_STATS=1: where a mixture of experts' one-token steps go. Per layer step: picks found in the
 /// expert cache and not; time waiting for the GPU (the copy to the host), routing, the CPU's experts, the copy
 /// back, and the cache's bookkeeping; uploads queued.
-static MOE_STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static MOE_STATS: [AtomicU64; 17] = [const { AtomicU64::new(0) }; 17];
 const MS_TAILWAIT: usize = 14; // the step's result copied back (waits for the tail)
 const MS_TICK: usize = 15; // the expert cache's tick after a step
+const MS_NGRAM: usize = 16; // Qwen4: the n-gram rows gathered on the host before a step
 const MS_STEP: usize = 12; // a GPU-routed token's step, entry to its last launch
 const MS_BETWEEN: usize = 13; // from one routed step's end to the next's start (the tail on the GPU, the caller's work)
 static MS_LAST_END: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
@@ -11379,7 +11392,7 @@ pub fn moe_stats_take(tokens: usize) -> Option<String> {
     let (faults, working_set) = os::page_faults();
     let new_faults = faults.saturating_sub(FAULTS.swap(faults, Ordering::Relaxed));
     Some(format!(
-        "[moe: {} layer steps, {:.1}% of expert picks in the GPU cache, {:.1} uploads and {:.0} page faults per token (working set {} MB); per token: waiting for the GPU {:.2} ms, routing {:.2} ms, GPU experts queued {:.2} ms, CPU experts {:.2} ms in {:.1} calls of {:.0} us, copy back {:.2} ms, cache upkeep {:.2} ms, graph launches {:.2} ms; routed step {:.2} ms, between steps {:.2} ms (result copy {:.2}, cache tick {:.2}){}]",
+        "[moe: {} layer steps, {:.1}% of expert picks in the GPU cache, {:.1} uploads and {:.0} page faults per token (working set {} MB); per token: waiting for the GPU {:.2} ms, routing {:.2} ms, GPU experts queued {:.2} ms, CPU experts {:.2} ms in {:.1} calls of {:.0} us, copy back {:.2} ms, cache upkeep {:.2} ms, graph launches {:.2} ms; routed step {:.2} ms, between steps {:.2} ms (result copy {:.2}, cache tick {:.2}, n-gram rows {:.2}){}]",
         v[MS_STEPS],
         100.0 * hits,
         v[MS_UPLOADS] as f64 / tokens,
@@ -11398,6 +11411,7 @@ pub fn moe_stats_take(tokens: usize) -> Option<String> {
         ms(MS_BETWEEN),
         ms(MS_TAILWAIT),
         ms(MS_TICK),
+        ms(MS_NGRAM),
         match ram_floor_mb() {
             0 => String::new(),
             mb => format!("; RAM floor {mb} MB, {} MB of experts released for it so far, {} MB available", RAM_RELEASED.load(Ordering::Relaxed) >> 20, os::available_ram() >> 20),
