@@ -1084,11 +1084,11 @@ __device__ __forceinline__ void q3k_dp4a(DP4A_PARAMS) {
         }
 }
 
-// Q2_K, repacked at upload to 96-byte blocks: 16 scale bytes (low nibble the scale, high the min), 64 bytes of
-// 2-bit values laid out as Q3_K's 2-bit pairs, f16 d and f16 dmin, 12 pad bytes. Lanes walk it as q3k_dp4a does
+// Q2_K in its GGUF blocks of 84 bytes: 16 scale bytes (low nibble the scale, high the min), 64 bytes of 2-bit values
+// laid out as Q3_K's 2-bit pairs, f16 d and f16 dmin; blocks only 4-byte aligned, so read 4 bytes at a time. Lanes walk it as q3k_dp4a does
 // (the scale of 16 values is indexed the same way); a value is d * scale * q - dmin * min, q unsigned 0..3, so
 // each 8-value part adds d * scale * (q . x) - dmin * min * (sum of x).
-#define Q2K_GPU_BYTES 96
+#define Q2K_GPU_BYTES 84
 template <int NT, int R>
 __device__ __forceinline__ void q2k_dp4a(DP4A_PARAMS) {
     int row0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * R;
@@ -1111,8 +1111,8 @@ __device__ __forceinline__ void q2k_dp4a(DP4A_PARAMS) {
             int row = min(row0 + r, rows - 1); // past the end: computed, never stored
             const unsigned char* b = w + (size_t)row * row_bytes + (size_t)sb * Q2K_GPU_BYTES;
             // this lane's 4 scale bytes (groups 0..3 of its half and 16-value part) are bytes 8*half + 2*g + sub
-            int2 sw = *reinterpret_cast<const int2*>(b + 8 * half);
-            int2 qs = *reinterpret_cast<const int2*>(b + 16 + 32 * half + l0);
+            int2 sw = make_int2(*reinterpret_cast<const int*>(b + 8 * half), *reinterpret_cast<const int*>(b + 8 * half + 4));
+            int2 qs = make_int2(*reinterpret_cast<const int*>(b + 16 + 32 * half + l0), *reinterpret_cast<const int*>(b + 20 + 32 * half + l0));
             unsigned dd = *reinterpret_cast<const unsigned*>(b + 80);
             d[r] = h2f(dd & 0xFFFF);
             dm[r] = h2f(dd >> 16);
@@ -6827,14 +6827,11 @@ fn q3k_repack(blk: &[u8], o: &mut [u8]) {
     o[48..112].copy_from_slice(&blk[32..96]); // 2-bit pairs
 }
 
-/// A Q2_K block (84 bytes) as the GPU reads it (Q2K_GPU_BYTES): scales, the 2-bit values, d and dmin, padding.
+/// A Q2_K block as the GPU reads it (Q2K_GPU_BYTES): the GGUF block as it is (scales, the 2-bit values, d, dmin).
 fn q2k_repack(blk: &[u8], o: &mut [u8]) {
-    o[..16].copy_from_slice(&blk[..16]);
-    o[16..80].copy_from_slice(&blk[16..80]);
-    o[80..84].copy_from_slice(&blk[80..84]);
-    o[84..96].fill(0);
+    o[..84].copy_from_slice(&blk[..84]);
 }
-const Q2K_GPU_BYTES: usize = 96;
+const Q2K_GPU_BYTES: usize = 84;
 
 /// `ghost-infer q2kcheck <model> <tensor>`: a Q2_K matrix through the GPU expert kernel (moe_gate_up_q2k, as an
 /// expert's gate and up) and through the CPU's kernel, on the same int8 activations: the rows must agree.
