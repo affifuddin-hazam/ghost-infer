@@ -212,6 +212,10 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // GHOST_INFER_RAM_FLOOR=<GB> for every command (also those without options, such as top); --ram-floor wins
+    if let Some(gb) = std::env::var("GHOST_INFER_RAM_FLOOR").ok().and_then(|v| v.trim().parse::<f64>().ok()) {
+        cuda::set_ram_floor_mb((gb.max(0.0) * 1024.0) as u64, true);
+    }
     let rest = args.get(1..).unwrap_or(&[]);
     let result = match args.first().map(String::as_str) {
         Some("inspect") if rest.len() == 1 => inspect(&PathBuf::from(&rest[0])),

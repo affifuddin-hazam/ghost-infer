@@ -21,7 +21,8 @@ const MAX_BATCH: usize = 1024; // prompt tokens per GPU pass: big batches keep t
 /// even RAM: every pass streams nearly all of them, so a pass of 4096 tokens reads a long prompt's experts once
 /// where 1024 would read them several times (for about 400 MB more activations).
 pub fn max_batch(cfg: &Config) -> usize {
-    let b = if cfg.delta.is_some() { 4096 } else { MAX_BATCH };
+    // (never more than the context holds: Qwen4's is capped at 2048, and its batch scratch is wide)
+    let b = if cfg.delta.is_some() { 4096 } else { MAX_BATCH }.min(cfg.max_ctx.max(MIN_FIT_BATCH));
     match BATCH_CAP.load(Ordering::Relaxed) {
         0 => b,
         cap => b.min(cap),
@@ -3765,6 +3766,24 @@ __global__ void q3k_to_q8(const unsigned char* __restrict__ w, signed char* __re
     if (lane == 0) d[b] = dd;
 }
 
+// Q2_K in its 96-byte GPU blocks (q2k_dp4a) to Q8 as above: value l of 32-value block k (half k >> 2, group k & 3)
+// is d * scale * q - dmin * min, scale byte 8 * half + 2 * group + l / 16.
+__global__ void q2k_to_q8(const unsigned char* __restrict__ w, signed char* __restrict__ q, float* __restrict__ d, int blocks32) {
+    int b = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (b >= blocks32) return;
+    int sb = b >> 3, k = b & 7, half = k >> 2, g = k & 3, l = lane;
+    const unsigned char* blk = w + (size_t)sb * Q2K_GPU_BYTES;
+    int qv = (blk[16 + 32 * half + l] >> (2 * g)) & 3;
+    int sc = blk[8 * half + 2 * g + (l >> 4)];
+    unsigned dm = *reinterpret_cast<const unsigned*>(blk + 80);
+    float v = h2f(dm & 0xFFFF) * (float)(sc & 15) * (float)qv - h2f(dm >> 16) * (float)(sc >> 4);
+    float amax = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, o));
+    float dd = amax / 127.f;
+    q[(size_t)b * 32 + l] = (signed char)__float2int_rn(dd != 0.f ? v / dd : 0.f);
+    if (lane == 0) d[b] = dd;
+}
+
 // GGUF Q5_K (176-byte blocks: f16 d, f16 dmin, 12 scale bytes, 32 high-bit bytes, 128 nibble bytes) to
 // Q8 as above. 32-value block k of a super-block is sub-block k (scale and min from the 12 bytes).
 __global__ void q5k_to_q8(const unsigned char* __restrict__ w, signed char* __restrict__ q, float* __restrict__ d, int blocks32) {
@@ -5862,6 +5881,7 @@ struct Kernels {
     moe_gather: Ptr,
     moe_scatter: Ptr,
     q3k_to_q8: Ptr,
+    q2k_to_q8: Ptr,
     q5k_to_q8: Ptr,
     // multi-head latent attention
     rmsnorm_rows: Ptr,
@@ -6118,6 +6138,7 @@ impl Kernels {
                 moe_gather: get("moe_gather")?,
                 moe_scatter: get("moe_scatter")?,
                 q3k_to_q8: get("q3k_to_q8")?,
+                q2k_to_q8: get("q2k_to_q8")?,
                 q5k_to_q8: get("q5k_to_q8")?,
                 rmsnorm_rows: get("rmsnorm_rows")?,
                 mla_kv: get("mla_kv")?,
@@ -7542,7 +7563,7 @@ impl ExpertCache {
         let q5k = std::env::var_os("GHOST_INFER_NO_Q5K_CACHE").is_none();
         let q2k = |[g, u, _]: &[ExpertTensor; 3]| g.ty == GgmlType::Q2K && u.ty == GgmlType::Q2K;
         let cacheable: Vec<bool> = moe.tensors.iter().map(|t| ((q3k(t) || q2k(t)) && (t[2].ty == GgmlType::Q4K || (q5k && t[2].ty == GgmlType::Q5K))) || iq2_fmt(t).is_some()).collect();
-        let batch_ok = moe.tensors.iter().filter(|t| t[0].rows > 0).all(|t| (q3k(t) && matches!(t[2].ty, GgmlType::Q4K | GgmlType::Q5K)) || iq2_fmt(t).is_some());
+        let batch_ok = moe.tensors.iter().filter(|t| t[0].rows > 0).all(|t| ((q3k(t) || q2k(t)) && matches!(t[2].ty, GgmlType::Q4K | GgmlType::Q5K)) || iq2_fmt(t).is_some());
         moe.tensors.iter().find(|t| t[0].rows > 0).ok_or("no expert layers")?;
         // (prompt batches convert Q3_K experts to int8 on the GPU; Q2_K ones run on the CPU there: batch_ok is false)
         let gate_bytes: Vec<usize> = moe.tensors.iter().map(|t| if q3k(t) { t[0].rows * (t[0].cols / 256) * Q3K_GPU_BYTES } else if q2k(t) { t[0].rows * (t[0].cols / 256) * Q2K_GPU_BYTES } else { t[0].stride }).collect();
@@ -8643,7 +8664,8 @@ impl GpuModel {
         let ws_loaded = os::page_faults().1;
         os::release(&g.shards().iter().map(|sh| (sh.mmap.as_ptr() as usize, sh.mmap.len())).collect::<Vec<_>>());
         let hadamard = folding.map(|f| f.h);
-        let model = GpuModel { output_norm, rope_freqs, cfg, k, embd, output, layers, moe, cache: Default::default(), prefill_shared, device, int8_q8: false, iq_scratch, lora_t: None, lora: None, hadamard, _fold_signs: fold_signs, hc_head, ple_table, _weights: up.arena.take() };
+        let int8_q8 = int8_q8_default(&cfg);
+        let model = GpuModel { output_norm, rope_freqs, cfg, k, embd, output, layers, moe, cache: Default::default(), prefill_shared, device, int8_q8, iq_scratch, lora_t: None, lora: None, hadamard, _fold_signs: fold_signs, hc_head, ple_table, _weights: up.arena.take() };
         if std::env::var_os("GHOST_INFER_LOAD_TIMES").is_some() {
             let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
             eprintln!(
@@ -9402,6 +9424,9 @@ impl GpuModel {
         let mut cache_ref = self.cache.borrow_mut();
         if cache_ref.is_none() {
             let moe = self.moe.as_ref().ok_or("mixture of experts without its experts")?;
+            if moe_stats_on() {
+                eprintln!("[expert cache: {} MB free on the GPU when made, {} MB kept in reserve]", free_memory()? >> 20, reserve() >> 20);
+            }
             *cache_ref = Some(ExpertCache::new(moe, &self.cfg, expert_cache_budget()?)?);
         }
         Ok(())
@@ -9729,7 +9754,7 @@ impl GpuModel {
                 let (q, dq) = (cache.conv_q.ptr + (j * gate_blocks * 32) as u64, cache.conv_d.ptr + (j * gate_blocks * 4) as u64);
                 match fmt {
                     Some(f) => k.launch(k.iq2_to_q8, (gate_blocks.div_ceil(8) as u32, 1), 256, 0, &[Arg::P(p), Arg::P(q), Arg::P(dq), Arg::I(gate_blocks as i32), Arg::I(f)])?,
-                    None => k.launch(k.q3k_to_q8, (gate_blocks.div_ceil(8) as u32, 1), 256, 0, &[Arg::P(p), Arg::P(q), Arg::P(dq), Arg::I(gate_blocks as i32)])?,
+                    None => k.launch(if g.ty == GgmlType::Q2K { k.q2k_to_q8 } else { k.q3k_to_q8 }, (gate_blocks.div_ceil(8) as u32, 1), 256, 0, &[Arg::P(p), Arg::P(q), Arg::P(dq), Arg::I(gate_blocks as i32)])?,
                 }
             }
             let idx = cache.idx.ptr + (offs[e] * 4) as u64;
@@ -9796,15 +9821,30 @@ impl GpuModel {
     /// A mixer over `n` tokens' streams (from `xhc`) into `out` (n x dim): the block's input; with inject, its
     /// scatter weights' logits into hcb.inj and the input kept in hcb.keep (hc_combine takes it back out).
     fn hc_mix(&self, mix: &GpuHcMix, h: &crate::qwen4::Hc, xhc: u64, n: usize, out: u64, s: &GpuSession) -> Result<(), String> {
+        let (dim, wide) = (self.cfg.dim, h.count * self.cfg.dim);
+        // HC_ROWS tokens at a time (the scratch is that wide); each token's arithmetic is its own
+        let mut b = 0;
+        while b < n {
+            let m = (n - b).min(HC_ROWS);
+            self.hc_mix_rows(mix, h, xhc + (4 * b * wide) as u64, m, out + (4 * b * dim) as u64, b, s)?;
+            b += m;
+        }
+        Ok(())
+    }
+
+    /// hc_mix on `n` <= HC_ROWS tokens starting at token `b0` of the batch (for the inject weights and the kept input).
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix_rows(&self, mix: &GpuHcMix, h: &crate::qwen4::Hc, xhc: u64, n: usize, out: u64, b0: usize, s: &GpuSession) -> Result<(), String> {
         let (k, c) = (&self.k, &self.cfg);
         let hb = s.hcb.as_ref().ok_or("no hyper-connection buffers")?;
         let (dim, wide, lr) = (c.dim, h.count * c.dim, h.low_rank);
+        let (inj, keep) = (hb.inj.ptr + (4 * b0 * h.count) as u64, hb.keep.ptr + (4 * b0 * dim) as u64);
         k.launch(k.hc_norm, ((n * h.count) as u32, 1), 256, 0, &[Arg::P(xhc), Arg::P(mix.norm.ptr), Arg::P(hb.xn.ptr), Arg::I(dim as i32), Arg::I(h.count as i32), Arg::F(c.norm_eps)])?;
         self.matmul_one(&mix.down, hb.xn.ptr, hb.li.ptr, n, false, s)?;
-        k.launch(k.hc_lo, (n as u32, 1), 256, 0, &[Arg::P(hb.li.ptr), Arg::I(mix.down.rows as i32), Arg::P(hb.lo.ptr), Arg::P(hb.inj.ptr), Arg::I(lr as i32), Arg::I(h.count as i32), Arg::I(mix.inject as i32)])?;
+        k.launch(k.hc_lo, (n as u32, 1), 256, 0, &[Arg::P(hb.li.ptr), Arg::I(mix.down.rows as i32), Arg::P(hb.lo.ptr), Arg::P(inj), Arg::I(lr as i32), Arg::I(h.count as i32), Arg::I(mix.inject as i32)])?;
         self.matmul_one(&mix.up, hb.lo.ptr, hb.gate.ptr, n, false, s)?;
         let _ = wide;
-        k.launch(k.hc_out, (dim.div_ceil(256) as u32, n as u32), 256, 0, &[Arg::P(hb.xn.ptr), Arg::P(hb.gate.ptr), Arg::P(out), Arg::P(if mix.inject { hb.keep.ptr } else { 0 }), Arg::I(dim as i32), Arg::I(h.count as i32)])
+        k.launch(k.hc_out, (dim.div_ceil(256) as u32, n as u32), 256, 0, &[Arg::P(hb.xn.ptr), Arg::P(hb.gate.ptr), Arg::P(out), Arg::P(if mix.inject { keep } else { 0 }), Arg::I(dim as i32), Arg::I(h.count as i32)])
     }
 
     /// The last block's output (s.x minus the input it was given) into the streams.
@@ -9826,17 +9866,19 @@ impl GpuModel {
             self.hc_combine(&h, n, s)?;
         }
         if let (Some(pl), Some(table)) = (&layer.ple, &self.ple_table) {
-            self.ple_apply(pl, table, &h, n, s)?;
+            self.timed(9, || self.ple_apply(pl, table, &h, n, s))?;
         }
-        self.hc_mix(&mix[0], &h, hb.xhc.ptr, n, s.x.ptr, s)
+        self.timed(8, || self.hc_mix(&mix[0], &h, hb.xhc.ptr, n, s.x.ptr, s))
     }
 
     /// Qwen4, before a layer's feed-forward: the attention's output into the streams, then the mixer.
     fn hc_before_ffn(&self, layer: &GpuLayer, n: usize, s: &GpuSession) -> Result<(), String> {
         let (Some(h), Some(mix)) = (self.cfg.hc, &layer.hc) else { return Ok(()) };
         let hb = s.hcb.as_ref().ok_or("no hyper-connection buffers")?;
-        self.hc_combine(&h, n, s)?;
-        self.hc_mix(&mix[1], &h, hb.xhc.ptr, n, s.x.ptr, s)
+        self.timed(8, || {
+            self.hc_combine(&h, n, s)?;
+            self.hc_mix(&mix[1], &h, hb.xhc.ptr, n, s.x.ptr, s)
+        })
     }
 
     /// The PLE layer on the GPU: the batch's gathered rows (put in hcb.emb_host by ple_gather) copied over,
@@ -10586,6 +10628,9 @@ enum Input<'a> {
     Vectors(&'a [f32]),
 }
 
+/// Tokens a mixer handles at once (its scratch is this many tokens' streams wide).
+const HC_ROWS: usize = 256;
+
 /// Qwen4's per-session buffers: the streams, the mixers' scratch, and the PLE layer's.
 struct HcBufs {
     xhc: DeviceBuf,
@@ -10610,14 +10655,15 @@ impl HcBufs {
         let emb = cfg.ple.as_ref().map_or(1, |p| p.heads() * p.head_dim);
         let hist = cfg.ple.as_ref().map_or(1, |p| p.hist());
         let f = |count: usize| DeviceBuf::alloc(4 * count.max(1));
+        let m = n.min(HC_ROWS); // the mixers' scratch: hc_mix goes HC_ROWS tokens at a time
         Ok(HcBufs {
             xhc: f(n * wide)?,
             keep: f(n * cfg.dim)?,
             inj: f(n * h.count)?,
-            xn: f(n * wide)?,
-            li: f(n * (h.low_rank + h.count))?,
-            lo: f(n * h.low_rank)?,
-            gate: f(n * wide)?,
+            xn: f(m * wide)?,
+            li: f(m * (h.low_rank + h.count))?,
+            lo: f(m * h.low_rank)?,
+            gate: f(m * wide)?,
             emb: f(n * emb)?,
             emb_host: HostBuf::alloc(4 * n * emb)?,
             key: f(if cfg.ple.is_some() { n * wide } else { 1 })?,
@@ -10825,6 +10871,9 @@ impl GpuSession {
                 sizes[i] = sizes[i].div_ceil(mb).max(64);
             }
             sizes[14] = 4;
+        }
+        if moe_stats_on() {
+            eprintln!("[session buffers (MB): {:?}, caches {} MB, DeltaNet {} MB; GPU free before {} MB]", sizes.map(|b| b >> 20), (cfg.n_attn_layers() * cap * Self::cache_rows(cfg).iter().sum::<usize>()) >> 20, (2 * Self::delta_bytes(cfg)) >> 20, free_memory().unwrap_or(0) >> 20);
         }
         let [xq, xd, xsum, att_part, tokens, x, xb, qkv, att, gu, h, logits_dev, picks, pos_dev, att_scr] = sizes.map(DeviceBuf::alloc);
         let [k_row, v_row, ks_row, vs_row] = Self::cache_rows(cfg);
@@ -11162,6 +11211,17 @@ pub fn set_extra_reserve(bytes: usize) {
 }
 
 /// The GPU memory kept free: FIT_RESERVE and any extra.
+/// Whether Q8_0 weights decode with int8 activations (dp4a) rather than f32 ones: for Qwen4, whose whole trunk is
+/// Q8_0 (as llama.cpp does: q8 activations for Q8_0 weights; its top tokens are the CPU's); GHOST_INFER_INT8_Q8=1
+/// for any model, GHOST_INFER_INT8_Q8=0 never.
+fn int8_q8_default(cfg: &Config) -> bool {
+    match std::env::var("GHOST_INFER_INT8_Q8").ok().as_deref() {
+        Some("0") => false,
+        Some(_) => true,
+        None => cfg.hc.is_some(),
+    }
+}
+
 fn reserve() -> usize {
     FIT_RESERVE + EXTRA_RESERVE.load(Ordering::Relaxed)
 }

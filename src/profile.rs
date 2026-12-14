@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-pub const OPS: [&str; 8] = ["embed", "norm+quant", "qkv matmul", "rope+cache", "attention", "out matmul", "ffn matmul", "logits"];
+/// (the last two are parts of others: Qwen4's mixers inside the norms' and ffn's time, its n-gram layer inside the mixers')
+pub const OPS: [&str; 10] = ["embed", "norm+quant", "qkv matmul", "rope+cache", "attention", "out matmul", "ffn matmul", "logits", "(hc mixers)", "(n-gram)"];
 
 static TOTALS: [AtomicU64; OPS.len()] = [const { AtomicU64::new(0) }; OPS.len()];
 static ENABLED: AtomicBool = AtomicBool::new(false);
