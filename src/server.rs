@@ -211,6 +211,7 @@ struct Loaded {
     inkling: bool,  // Inkling 2's chat format (<|message_user|><|content_text|>...<|end_message|>)
     coder: bool,   // Qwen3-Coder's tool format (XML) instead of Qwen3's (JSON)
     keep_thinking: bool, // earlier replies keep their thinking (Qwen3.8: preserve_thinking, on unless turned off)
+    qwen4: bool,         // Qwen4's ChatML (chat_prompt_qwen4): the reasoning effort's system turn, <think> opened
     backend: String, // where it runs, e.g. "GPU NVIDIA GeForce RTX 2060 SUPER (sm_75, ...)"
     about: Json,     // what the model is, from its file (about_model)
     tok: Arc<crate::tokenizer::Tokenizer>, // to count a prompt's tokens before sending it (the agent fits chats to the context)
@@ -646,6 +647,7 @@ fn loaded(id: &str, g: &crate::gguf::Gguf, engine: &Engine) -> Loaded {
         mistral: fmt.as_ref().is_some_and(|f| f.mistral),
         llama3: fmt.as_ref().is_some_and(|f| f.llama3),
         inkling: fmt.as_ref().is_some_and(|f| f.inkling),
+        qwen4: fmt.as_ref().is_some_and(|f| f.qwen4),
         coder: fmt.as_ref().is_some_and(|f| f.coder),
         keep_thinking: fmt.as_ref().is_some_and(|f| f.keep_thinking),
         backend: engine.backend.describe(),
@@ -2027,7 +2029,7 @@ fn handle(mut conn: TcpStream, work: &mpsc::Sender<Work>, shared: &Shared) -> Re
         _ => {}
     }
     // everything else needs a running model
-    let Some(Loaded { id: model_id, ctx, chat_ok, default_system, thinking, glm, mistral, llama3, inkling, coder, keep_thinking, .. }) = current.filter(|_| loading.is_none()) else {
+    let Some(Loaded { id: model_id, ctx, chat_ok, default_system, thinking, glm, mistral, llama3, inkling, coder, keep_thinking, qwen4, .. }) = current.filter(|_| loading.is_none()) else {
         if matches!(req.path.trim_end_matches('/'), "/v1/chat/completions" | "/v1/completions" | "/v1/models") {
             let msg = match loading.as_deref() {
                 Some(what) => format!("loading {what}; try again in a moment"),
@@ -2073,6 +2075,7 @@ fn handle(mut conn: TcpStream, work: &mpsc::Sender<Work>, shared: &Shared) -> Re
     };
     let prompt = match (chat, glm, mistral) {
         (true, ..) if inkling => chat_prompt_inkling(&body, think_default),
+        (true, ..) if qwen4 => chat_prompt_qwen4(&body, think_default),
         (true, true, _) => chat_prompt_glm(&body, think_default, thinking),
         (true, _, true) => chat_prompt_mistral(&body),
         (true, ..) if llama3 => chat_prompt_llama3(&body),
@@ -2885,7 +2888,8 @@ fn chat_prompt(body: &Json, default_system: Option<&str>, think_default: bool, s
 /// Text a chat prompt already holds that the reply is read with: a prompt that opens the reply's reasoning
 /// (GLM's `<think>`, Qwen3.5's `<think>\n`) gets a reply that starts with it too.
 pub(crate) fn reply_lead(prompt: &str) -> &'static str {
-    if prompt.ends_with("<|assistant|><think>") {
+    // (GLM's, and Qwen4's opened reasoning: `<|im_start|>assistant\n<think>`)
+    if prompt.ends_with("<|assistant|><think>") || prompt.ends_with("<|im_start|>assistant\n<think>") {
         "<think>"
     } else if prompt.ends_with("<|im_start|>assistant\n<think>\n") {
         "<think>\n"
@@ -3113,6 +3117,107 @@ fn chat_prompt_inkling(body: &Json, think_default: bool) -> Result<String, Strin
 /// `chat_prompt` for GLM-4 (GLM-4.7-Flash), as its template writes it: `[gMASK]<sop>`, then each message
 /// after its role token with no newlines, earlier replies without their reasoning, tools and tool calls
 /// in GLM's XML form, and `<|assistant|>` followed by `<think>` (thinking) or `</think>` (not).
+/// Qwen4's ChatML, as its template writes it: a first system turn with the reasoning effort (xhigh, high, low or
+/// off; from chat_template_kwargs.enable_thinking, reasoning_effort, else serve's --no-think) and the tools; every
+/// system and user message a turn of its own; replies as <think>reasoning</think>content with the calls in
+/// Qwen3-Coder's XML, their reasoning kept (preserve_thinking, on unless turned off); tool results in tool turns;
+/// the reply opened with <think> (closed at once when the effort is off).
+fn chat_prompt_qwen4(body: &Json, think_default: bool) -> Result<String, String> {
+    let messages = body.get("messages").and_then(Json::as_array).ok_or("messages must be a list")?;
+    if messages.is_empty() {
+        return Err("messages is empty".into());
+    }
+    let kwargs = body.get("chat_template_kwargs");
+    let enable = kwargs.and_then(|k| k.get("enable_thinking")).and_then(Json::as_bool);
+    let asked = body.get("reasoning_effort").and_then(Json::as_str).map(|e| match e.to_ascii_lowercase().as_str() {
+        "none" | "minimal" | "off" => "off",
+        "low" => "low",
+        "xhigh" => "xhigh",
+        _ => "high",
+    });
+    let effort = match (enable, asked) {
+        (Some(false), _) => "off",
+        (_, Some(e)) => e,
+        (Some(true), None) => "high",
+        (None, None) => if think_default { "high" } else { "off" },
+    };
+    let tools = request_tools(body);
+    let mut s = format!("<|im_start|>system\nReasoning effort is set to {effort}.");
+    if !tools.is_empty() {
+        s.push_str("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+        for t in tools {
+            let full = if t.get("type").and_then(Json::as_str) == Some("function") && t.get("function").is_some() {
+                t.clone()
+            } else {
+                crate::json::obj(vec![("type", crate::json::str("function")), ("function", t.get("function").cloned().unwrap_or_else(|| t.clone()))])
+            };
+            s.push_str(&full.to_python_string());
+            s.push('\n');
+        }
+        s.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    }
+    s.push_str("<|im_end|>\n");
+    let keep = kwargs.and_then(|k| k.get("preserve_thinking")).and_then(Json::as_bool).unwrap_or(true);
+    let last_user = messages.iter().rposition(|m| m.get("role").and_then(Json::as_str) == Some("user"));
+    for (i, m) in messages.iter().enumerate() {
+        let role = match m.get("role").and_then(Json::as_str) {
+            Some("developer") => "system",
+            Some(r @ ("system" | "user" | "assistant" | "tool")) => r,
+            Some(other) => return Err(format!("unknown message role {other}")),
+            None => return Err("a message has no role".into()),
+        };
+        let content = content_text(m.get("content"))?;
+        match role {
+            "system" | "user" => s.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n")),
+            "tool" => s.push_str(&format!("<|im_start|>tool\n{content}\n<|im_end|>\n")),
+            _ => {
+                let (mut reasoning, mut text) = (String::new(), content.clone());
+                if let Some(r) = m.get("reasoning_content").or_else(|| m.get("reasoning")).and_then(Json::as_str) {
+                    reasoning = r.to_string();
+                } else if let Some((before, after)) = content.split_once("</think>") {
+                    reasoning = before.rsplit("<think>").next().unwrap_or("").to_string();
+                    text = after.to_string();
+                }
+                if !keep && last_user.is_some_and(|u| i < u) {
+                    reasoning.clear();
+                }
+                let reasoning = reasoning.trim();
+                s.push_str("<|im_start|>assistant\n<think>");
+                if !(effort == "off" && reasoning.is_empty()) {
+                    s.push_str(reasoning);
+                }
+                s.push_str("</think>");
+                s.push_str(text.trim());
+                for call in m.get("tool_calls").and_then(Json::as_array).unwrap_or(&[]) {
+                    let f = call.get("function").unwrap_or(call);
+                    s.push_str(&format!("<tool_call>\n<function={}>\n", f.get("name").and_then(Json::as_str).unwrap_or("")));
+                    let args = match f.get("arguments") {
+                        Some(Json::Str(a)) => Json::parse(a).unwrap_or(Json::Null),
+                        Some(a) => a.clone(),
+                        None => Json::Null,
+                    };
+                    if let Json::Obj(fields) = args {
+                        for (k, v) in fields {
+                            let v = match v {
+                                Json::Str(t) => t,
+                                other => other.to_python_string(),
+                            };
+                            s.push_str(&format!("<parameter={k}>\n{v}\n</parameter>\n"));
+                        }
+                    }
+                    s.push_str("</function>\n</tool_call>");
+                }
+                s.push_str("<|im_end|>\n");
+            }
+        }
+    }
+    s.push_str("<|im_start|>assistant\n<think>");
+    if effort == "off" {
+        s.push_str("</think>");
+    }
+    Ok(s)
+}
+
 fn chat_prompt_glm(body: &Json, think_default: bool, switch: bool) -> Result<String, String> {
     let messages = body.get("messages").and_then(Json::as_array).ok_or("messages must be a list")?;
     if messages.is_empty() {
@@ -3299,7 +3404,9 @@ const LLAMA3_REPLY_HEAD: &str = "<|start_header_id|>assistant<|end_header_id|>\n
 
 /// A chat request's prompt in the loaded model's format.
 fn chat_prompt_for(loaded: &Loaded, body: &Json, think_default: bool) -> Result<String, String> {
-    if loaded.glm {
+    if loaded.qwen4 {
+        chat_prompt_qwen4(body, think_default)
+    } else if loaded.glm {
         chat_prompt_glm(body, think_default, loaded.thinking)
     } else if loaded.mistral {
         chat_prompt_mistral(body)

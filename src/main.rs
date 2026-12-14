@@ -1479,23 +1479,26 @@ struct ChatFormat {
     inkling: bool,
     /// earlier replies keep their thinking unless a request says otherwise (Qwen3.8's preserve_thinking)
     keep_thinking: bool,
+    /// Qwen4's ChatML: a first system turn "Reasoning effort is set to high." (or off), the reply opened with
+    /// <think> (and closed at once when thinking is off), no newlines around the tags
+    qwen4: bool,
 }
 
 impl ChatFormat {
     fn detect(g: &Gguf) -> Result<ChatFormat, String> {
         let tpl = g.get("tokenizer.chat_template").and_then(Value::as_str).unwrap_or("");
         if tpl.contains("<|message_user|>") && tpl.contains("<|content_text|>") {
-            return Ok(ChatFormat { default_system: None, thinking: true, glm: false, coder: false, mistral: false, llama3: false, inkling: true, keep_thinking: false });
+            return Ok(ChatFormat { default_system: None, thinking: true, glm: false, coder: false, mistral: false, llama3: false, inkling: true, keep_thinking: false, qwen4: false });
         }
         let glm = tpl.contains("[gMASK]") && tpl.contains("<|assistant|>");
         if glm {
-            return Ok(ChatFormat { default_system: None, thinking: tpl.contains("enable_thinking"), glm, coder: false, mistral: false, llama3: false, inkling: false, keep_thinking: false });
+            return Ok(ChatFormat { default_system: None, thinking: tpl.contains("enable_thinking"), glm, coder: false, mistral: false, llama3: false, inkling: false, keep_thinking: false, qwen4: false });
         }
         if !tpl.contains("<|im_start|>") && tpl.contains("[INST]") {
-            return Ok(ChatFormat { default_system: None, thinking: false, glm: false, coder: false, mistral: true, llama3: false, inkling: false, keep_thinking: false });
+            return Ok(ChatFormat { default_system: None, thinking: false, glm: false, coder: false, mistral: true, llama3: false, inkling: false, keep_thinking: false, qwen4: false });
         }
         if !tpl.contains("<|im_start|>") && tpl.contains("<|start_header_id|>") {
-            return Ok(ChatFormat { default_system: None, thinking: false, glm: false, coder: false, mistral: false, llama3: true, inkling: false, keep_thinking: false });
+            return Ok(ChatFormat { default_system: None, thinking: false, glm: false, coder: false, mistral: false, llama3: true, inkling: false, keep_thinking: false, qwen4: false });
         }
         if !tpl.contains("<|im_start|>") {
             return Err("this model's chat template is not ChatML, GLM's, Mistral's, Llama 3's or Inkling 2's; use --raw".into());
@@ -1509,10 +1512,14 @@ impl ChatFormat {
             (!text.is_empty() && !text.contains("{{") && !text.contains("{%")).then(|| text.to_string())
         });
         let coder = tpl.contains("<function=") && tpl.contains("<parameter=");
-        Ok(ChatFormat { default_system, thinking: tpl.contains("enable_thinking"), glm, coder, mistral: false, llama3: false, inkling: false, keep_thinking: tpl.contains("preserve_thinking is undefined or preserve_thinking is true") })
+        Ok(ChatFormat { default_system, thinking: tpl.contains("enable_thinking"), glm, coder, mistral: false, llama3: false, inkling: false, keep_thinking: tpl.contains("preserve_thinking is undefined or preserve_thinking is true"), qwen4: tpl.contains("Reasoning effort is set to ") })
     }
 
     fn first_turn(&self, system: Option<&str>, user: &str) -> String {
+        if self.qwen4 {
+            let sys = system.map(|s| format!("<|im_start|>system\n{s}<|im_end|>\n")).unwrap_or_default();
+            return format!("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n{sys}{}", self.next_turn(user));
+        }
         if self.inkling {
             let sys = system.map(|s| format!("<|message_system|><|content_text|>{s}<|end_message|>")).unwrap_or_default();
             return format!("{sys}<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>{}", self.next_turn(user));
@@ -1540,6 +1547,9 @@ impl ChatFormat {
     }
 
     fn next_turn(&self, user: &str) -> String {
+        if self.qwen4 {
+            return format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>");
+        }
         if self.inkling {
             return format!("<|message_user|><|content_text|>{user}<|end_message|>");
         }
