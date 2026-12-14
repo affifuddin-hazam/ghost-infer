@@ -5217,6 +5217,185 @@ __global__ void wh_attention(const float* __restrict__ q, const float* __restric
     }
 }
 
+// ---- Qwen4 sparse attention (QSA, see qwen4::qsa_select) ----
+// RMSNorm (w) and NEOX RoPE at pos of one hd-wide row held in shared memory v; the whole block calls it.
+__device__ void qsa_norm_rope(float* v, const float* w, int hd, int pos, int rope_dim, float base, float eps, float* sh) {
+    float ss = 0.f;
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) ss += v[d] * v[d];
+    ss = block_sum(ss, sh);
+    float scale = rsqrtf(ss / hd + eps);
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) v[d] = v[d] * scale * w[d];
+    __syncthreads();
+    int half = rope_dim / 2;
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        float freq = powf(base, -2.0f * (float)i / (float)rope_dim);
+        float s, c;
+        sincosf((float)pos * freq, &s, &c);
+        float a = v[i], b = v[i + half];
+        v[i] = a * c - b * s;
+        v[i + half] = a * s + b * c;
+    }
+    __syncthreads();
+}
+
+// The indexer's rows of the batch (src + b * stride: nh query heads, then the key, each hd wide): queries normed
+// and rotated into iq (b, head rows), keys as they are into the layer's raw cache (raw, a row per position).
+// grid (n, nh + 1), block 128.
+__global__ void qsa_index(const float* __restrict__ src, int stride, const float* __restrict__ qn, float* __restrict__ iq,
+                          float* __restrict__ raw, int pos0, const int* __restrict__ posp, int nh, int hd, int rope_dim, float base, float eps) {
+    __shared__ float sh[32];
+    __shared__ float v[256];
+    if (posp) pos0 = *posp;
+    int b = blockIdx.x, h = blockIdx.y, pos = pos0 + b;
+    const float* in = src + (size_t)b * stride + h * hd;
+    if (h == nh) {
+        for (int d = threadIdx.x; d < hd; d += blockDim.x) raw[(size_t)pos * hd + d] = in[d];
+        return;
+    }
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) v[d] = in[d];
+    __syncthreads();
+    qsa_norm_rope(v, qn, hd, pos, rope_dim, base, eps, sh);
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) iq[((size_t)b * nh + h) * hd + d] = v[d];
+}
+
+// The block position pos0 + b finishes, if it does: the mean of its kp raw keys, normed, rotated to its first
+// position, into pool (a row per block). grid (n), block 128; after qsa_index.
+__global__ void qsa_pool(const float* __restrict__ raw, float* __restrict__ pool, const float* __restrict__ kn, int pos0,
+                         const int* __restrict__ posp, int hd, int kp, int rope_dim, float base, float eps) {
+    __shared__ float sh[32];
+    __shared__ float v[256];
+    if (posp) pos0 = *posp;
+    int pos = pos0 + blockIdx.x;
+    if ((pos + 1) % kp != 0) return;
+    int blk = pos / kp;
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) {
+        float a = 0.f;
+        for (int t = 0; t < kp; t++) a += raw[(size_t)(blk * kp + t) * hd + d];
+        v[d] = a / (float)kp;
+    }
+    __syncthreads();
+    qsa_norm_rope(v, kn, hd, blk * kp, rope_dim, base, eps, sh);
+    for (int d = threadIdx.x; d < hd; d += blockDim.x) pool[(size_t)blk * hd + d] = v[d];
+}
+
+// Token r of the chunk at b0 (position pos0 + b0 + r): every finished block's score, the sum over heads of
+// relu(q_h . k_block) / sqrt(hd), into scores (a row of sstride per token). A warp per block (hd 128: 4 values
+// a lane); grid (blocks / 8, m), block 256.
+__global__ void qsa_score(const float* __restrict__ iq, const float* __restrict__ pool, float* __restrict__ scores, int sstride,
+                          int pos0, const int* __restrict__ posp, int b0, int nh, int hd, int kp, float scale) {
+    __shared__ float q[4 * 128];
+    if (posp) pos0 = *posp;
+    int r = blockIdx.y, pos = pos0 + b0 + r, nv = (pos + 1) / kp;
+    for (int i = threadIdx.x; i < nh * hd; i += blockDim.x) q[i] = iq[(size_t)(b0 + r) * nh * hd + i];
+    __syncthreads();
+    int blk = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (blk >= nv) return;
+    const float* k = pool + (size_t)blk * hd;
+    float s = 0.f;
+    for (int h = 0; h < nh; h++) {
+        float d = 0.f;
+        for (int i = lane; i < hd; i += 32) d += q[h * hd + i] * k[i];
+        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffff, d, o);
+        s += fmaxf(d, 0.f) * scale;
+    }
+    if (lane == 0) scores[(size_t)r * sstride + blk] = s;
+}
+
+// Number of set flags before this thread's in the block (1024 threads), and the block's total in *total.
+__device__ int qsa_scan(int f, int* wsum, int* total) {
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    unsigned bal = __ballot_sync(0xffffffff, f);
+    int before = __popc(bal & ((1u << lane) - 1));
+    __syncthreads();
+    if (lane == 0) wsum[wid] = __popc(bal);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int a = 0;
+        for (int w = 0; w < 32; w++) { int c = wsum[w]; wsum[w] = a; a += c; }
+        *total = a;
+    }
+    __syncthreads();
+    return wsum[wid] + before;
+}
+
+// Token r's positions to attend to, in order, into list (a row of lstride), and in cnt[r] their number less one
+// (the "position" the attention kernels take): every one up to its own while it has at most top blocks, else the
+// top best-scored blocks (ties: the earlier) and its unfinished block. grid (m), block 1024.
+__global__ void qsa_select(const float* __restrict__ scores, int sstride, int* __restrict__ list, int lstride, int* __restrict__ cnt,
+                           int pos0, const int* __restrict__ posp, int b0, int top, int kp) {
+    __shared__ int hist[256];
+    __shared__ int wsum[32];
+    __shared__ int total;
+    __shared__ unsigned prefix;
+    __shared__ int need;
+    if (posp) pos0 = *posp;
+    int r = blockIdx.x, pos = pos0 + b0 + r, nv = (pos + 1) / kp;
+    int* out = list + (size_t)r * lstride;
+    if (nv <= top) {
+        for (int i = threadIdx.x; i <= pos; i += blockDim.x) out[i] = i;
+        if (threadIdx.x == 0) cnt[r] = pos;
+        return;
+    }
+    const unsigned* s = reinterpret_cast<const unsigned*>(scores + (size_t)r * sstride); // scores >= 0: bits order as values
+    if (threadIdx.x == 0) { prefix = 0; need = top; }
+    unsigned mask = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        unsigned pf = prefix;
+        for (int i = threadIdx.x; i < nv; i += blockDim.x) {
+            unsigned u = s[i];
+            if ((u & mask) == pf) atomicAdd(&hist[(u >> shift) & 255], 1);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            int d = 255;
+            for (; d > 0; d--) {
+                if (need <= hist[d]) break;
+                need -= hist[d];
+            }
+            prefix = pf | ((unsigned)d << shift);
+        }
+        mask |= 255u << shift;
+        __syncthreads();
+    }
+    // prefix: the top-th best score; need: how many of the scores equal to it are kept (the earliest)
+    unsigned th = prefix;
+    int eq_left = need, written = 0;
+    for (int base = 0; base < nv; base += blockDim.x) {
+        int i = base + threadIdx.x;
+        unsigned u = i < nv ? s[i] : 0u;
+        int eq = i < nv && u == th;
+        int eq_before = qsa_scan(eq, wsum, &total);
+        int eq_total = total;
+        int take = i < nv && (u > th || (eq && eq_before < eq_left));
+        int at = qsa_scan(take, wsum, &total);
+        if (take)
+            for (int t = 0; t < kp; t++) out[(written + at) * kp + t] = i * kp + t;
+        written += total;
+        eq_left -= min(eq_total, eq_left);
+        __syncthreads();
+    }
+    int tail = (pos + 1) % kp;
+    for (int t = threadIdx.x; t < tail; t += blockDim.x) out[top * kp + t] = pos + 1 - tail + t;
+    if (threadIdx.x == 0) cnt[r] = top * kp + tail - 1;
+}
+
+// Token r's listed cache rows (keys, values and their scale rows: kb, vb, ksb, vsb bytes a position, multiples
+// of 4) copied in order to its scratch caches (gk + r * gstride rows ...). grid (rows, m), block 128.
+__global__ void qsa_gather(const int* __restrict__ list, int lstride, const int* __restrict__ cnt,
+                           const unsigned* __restrict__ kc, const unsigned* __restrict__ vc, const unsigned* __restrict__ ks, const unsigned* __restrict__ vs,
+                           unsigned* __restrict__ gk, unsigned* __restrict__ gv, unsigned* __restrict__ gks, unsigned* __restrict__ gvs,
+                           int kb, int vb, int ksb, int vsb, int rows) {
+    int i = blockIdx.x, r = blockIdx.y;
+    if (i > cnt[r]) return;
+    size_t p = list[(size_t)r * lstride + i], o = (size_t)r * rows + i;
+    for (int w = threadIdx.x; w < kb / 4; w += blockDim.x) gk[o * (kb / 4) + w] = kc[p * (kb / 4) + w];
+    for (int w = threadIdx.x; w < vb / 4; w += blockDim.x) gv[o * (vb / 4) + w] = vc[p * (vb / 4) + w];
+    for (int w = threadIdx.x; w < ksb / 4; w += blockDim.x) gks[o * (ksb / 4) + w] = ks[p * (ksb / 4) + w];
+    for (int w = threadIdx.x; w < vsb / 4; w += blockDim.x) gvs[o * (vsb / 4) + w] = vs[p * (vsb / 4) + w];
+}
+
 }
 "#);
 
@@ -6034,6 +6213,7 @@ struct Kernels {
     matmul_q2_0_dp4a: [[Ptr; 2]; 2], // [Q2_0 | PTQ1_0][1 token | up to 8]
     // Hadamard-folded weights' inputs
     hadamard_rows: Ptr,
+    qsa: [Ptr; 5], // Qwen4 sparse attention: qsa_index, qsa_pool, qsa_score, qsa_select, qsa_gather
     hadamard_perm: Ptr,
     matmul_q3k_dp4a: [Ptr; 2], // decode, Fmt::Q3K: [1 token | up to 8]
     /// every launch goes here (a blocking stream: the synchronous copies still order against it); CUDA
@@ -6289,6 +6469,7 @@ impl Kernels {
                 matmul_iq2_dp4a: get("matmul_iq2_dp4a")?,
                 matmul_q2_0_dp4a: [[get("matmul_q2_0_dp4a")?, get("matmul_q2_0_dp4a8")?], [get("matmul_ptq1_dp4a")?, get("matmul_ptq1_dp4a8")?]],
                 hadamard_rows: get("hadamard_rows")?,
+                qsa: [get("qsa_index")?, get("qsa_pool")?, get("qsa_score")?, get("qsa_select")?, get("qsa_gather")?],
                 hadamard_perm: get("hadamard_perm")?,
                 matmul_q3k_dp4a: [get("matmul_q3k_dp4a")?, get("matmul_q3k_dp4a8")?],
                 stream: {
@@ -6973,6 +7154,8 @@ struct GpuLayer {
     /// Qwen4: the mixers before the attention and the feed-forward (its norms are then ones), and the PLE layer
     hc: Option<[GpuHcMix; 2]>,
     ple: Option<GpuPle>,
+    /// Qwen4 sparse attention: the indexer's query and key norms (its projections end the qkv parts)
+    qsa: Option<[DeviceBuf; 2]>,
 }
 
 /// One hyper-connection mixer on the GPU (see qwen4::HcMix).
@@ -8155,6 +8338,7 @@ impl GpuWhisper {
             attn_gated: false,
             hc: None,
             ple: None,
+            qsa: None,
         };
         // its own non-blocking stream: it runs beside the language model, on a thread of its own
         let k = Arc::new(Kernels::compile_on(true, false)?);
@@ -8521,6 +8705,12 @@ impl GpuModel {
     /// load, with private: its kernels on a non-blocking stream of their own (see Kernels::private), for a
     /// model that runs on another thread beside the language model.
     pub fn load_with(g: &Gguf, cfg: Config, private: bool) -> Result<GpuModel, String> {
+        if let Some(q) = cfg.qsa {
+            // qsa_score holds a token's queries in 512 floats, qsa_index and qsa_pool a row in 256
+            if q.heads * q.head_dim > 512 || q.head_dim > 256 || (q.head_dim * 4) % q.kpool != 0 {
+                return Err(format!("GPU backend: a sparse-attention indexer of {} x {} is not supported", q.heads, q.head_dim));
+            }
+        }
         if let Some(m) = cfg.mla {
             if m.kv_lora != 512 || cfg.n_heads > 32 || (m.kv_lora + cfg.rope_dim) % 32 != 0 || m.kv_lora + cfg.rope_dim > 32 * 24 {
                 return Err(format!("GPU backend: latent attention with {} heads and a {}-wide cache row is not supported (512 + RoPE, up to 32 heads)", cfg.n_heads, m.kv_lora + cfg.rope_dim));
@@ -8625,7 +8815,10 @@ impl GpuModel {
                     (Vec::new(), Some(mla))
                 }
                 None => {
-                    let names = [p("attn_q"), p("attn_k"), p("attn_v")];
+                    let mut names = vec![p("attn_q"), p("attn_k"), p("attn_v")];
+                    if cfg.qsa.is_some() {
+                        names.extend([format!("blk.{i}.indexer.q_proj.weight"), format!("blk.{i}.indexer.k_proj.weight")]);
+                    }
                     let mut qkv = upload_parts(g, &names, up)?;
                     mark_folded(&mut qkv, g, &names, &is_folded, &fold_with((0, 0, 0)))?;
                     (qkv, None)
@@ -8675,7 +8868,11 @@ impl GpuModel {
                 fold_one(&mut down, &p("ffn_down"), (0, 0, 0));
                 GpuFfn::Dense { gate_up, down }
             };
-            layers.push(GpuLayer { attn_norm, qkv, q_norm, k_norm, mla, delta, wo, ffn_norm, ffn, lora: GpuLayerLora::default(), hc, ple });
+            let qsa = match cfg.qsa.filter(|_| delta.is_none() && cfg.mla.is_none()) {
+                Some(_) => Some([upload_vec(g, &format!("blk.{i}.indexer.q_norm.weight"), up)?, upload_vec(g, &format!("blk.{i}.indexer.k_norm.weight"), up)?]),
+                None => None,
+            };
+            layers.push(GpuLayer { attn_norm, qkv, q_norm, k_norm, mla, delta, wo, ffn_norm, ffn, lora: GpuLayerLora::default(), hc, ple, qsa });
         }
         let moe = if cfg.is_moe() { Some(CpuMoe::load(g, &cfg)?) } else { None };
         let output = if g.tensor("output.weight").is_some() {
@@ -9297,6 +9494,110 @@ impl GpuModel {
             }
             b0 += m;
         }
+        Ok(())
+    }
+
+    /// Whether this pass's attention layers take Qwen4's sparse path: a token past the budget's dense range, or a
+    /// one-token step of a session whose caches reach past it (its graphs fit every position; below the range
+    /// the lists hold every position, so the result is dense attention's). GHOST_INFER_QSA_DENSE=1: never (to compare).
+    fn qsa_sparse(&self, s: &GpuSession, n: usize) -> bool {
+        static DENSE: OnceLock<bool> = OnceLock::new();
+        if *DENSE.get_or_init(|| std::env::var_os("GHOST_INFER_QSA_DENSE").is_some()) {
+            return false;
+        }
+        self.cfg.qsa.is_some_and(|q| {
+            let rows = QsaBufs::rows(&q);
+            if n == 1 { s.cap >= rows } else { s.pos + n >= rows }
+        })
+    }
+
+    /// Qwen4's sparse attention for the batch, QSA_CHUNK tokens at a time: each token's block scores, its list of
+    /// positions (qsa_select), those cache rows gathered in order, and the one-token attention kernel on them.
+    fn qsa_attention(&self, s: &GpuSession, n: usize, slot: usize, (kc, vc, ks, vs): (u64, u64, u64, u64), posp: u64) -> Result<(), String> {
+        let (c, k) = (&self.cfg, &self.k);
+        let q = c.qsa.ok_or("no sparse attention")?;
+        let b = s.qsa.as_ref().ok_or("no sparse-attention buffers")?;
+        let [_, _, score, select, gather] = k.qsa;
+        let rows = QsaBufs::rows(&q);
+        let nb = s.cap.div_ceil(q.kpool);
+        let [kb, vb, ksb, vsb] = GpuSession::cache_rows(c);
+        let (q_dim, kv_dim) = (c.n_heads * c.head_dim, c.n_kv_heads * c.head_dim);
+        let row = (q_dim + 2 * kv_dim) * 4;
+        let scale = 1.0 / (q.head_dim as f32).sqrt();
+        let nsplit = self.max_splits(rows);
+        let want = self.att_want();
+        let tc = k.attention_decode_tc256.filter(|_| c.head_dim == 256 && self.gqa_kernel());
+        let (func, heads) = if let Some(f) = tc { (f, c.n_kv_heads) } else if self.gqa_kernel() { (k.attention_partial_gqa, c.n_kv_heads) } else { (k.attention_partial, c.n_heads) };
+        let ascale = 1.0 / (c.head_dim as f32).sqrt();
+        let mut b0 = 0;
+        while b0 < n {
+            let m = (n - b0).min(QSA_CHUNK);
+            k.launch(score, (nb.div_ceil(8) as u32, m as u32), 256, 0, &[Arg::P(b.iq.ptr), Arg::P(b.pool.at(slot)), Arg::P(b.scores.ptr), Arg::I(nb as i32), Arg::I(s.pos as i32), Arg::P(posp), Arg::I(b0 as i32), Arg::I(q.heads as i32), Arg::I(q.head_dim as i32), Arg::I(q.kpool as i32), Arg::F(scale)])?;
+            k.launch(select, (m as u32, 1), 1024, 0, &[Arg::P(b.scores.ptr), Arg::I(nb as i32), Arg::P(b.list.ptr), Arg::I(rows as i32), Arg::P(b.cnt.ptr), Arg::I(s.pos as i32), Arg::P(posp), Arg::I(b0 as i32), Arg::I(q.top_pools() as i32), Arg::I(q.kpool as i32)])?;
+            if std::env::var_os("GHOST_INFER_QSA_CHECK").is_some() && posp == 0 {
+                self.qsa_check(s, &q, slot, b0, m, rows)?;
+            }
+            let [gk, gv, gks, gvs] = &b.gather;
+            k.launch(gather, (rows as u32, m as u32), 128, 0, &[Arg::P(b.list.ptr), Arg::I(rows as i32), Arg::P(b.cnt.ptr), Arg::P(kc), Arg::P(vc), Arg::P(ks), Arg::P(vs), Arg::P(gk.ptr), Arg::P(gv.ptr), Arg::P(gks.ptr), Arg::P(gvs.ptr), Arg::I(kb as i32), Arg::I(vb as i32), Arg::I(ksb as i32), Arg::I(vsb as i32), Arg::I(rows as i32)])?;
+            for r in 0..m {
+                let t = b0 + r;
+                let (qkv, out, cnt) = (s.qkv.at(t * row), s.att.at(t * q_dim * 4), b.cnt.at(4 * r));
+                let caches = [gk.at(r * rows * kb), gv.at(r * rows * vb), gks.at(r * rows * ksb), gvs.at(r * rows * vsb)];
+                k.launch3(
+                    func,
+                    (heads as u32, 1, nsplit as u32),
+                    128,
+                    0,
+                    &[Arg::P(qkv), Arg::P(caches[0]), Arg::P(caches[1]), Arg::P(caches[2]), Arg::P(caches[3]), Arg::P(s.att_part.ptr), Arg::P(out), Arg::I(0), Arg::P(cnt), Arg::I(c.n_heads as i32), Arg::I(c.n_kv_heads as i32), Arg::I(c.head_dim as i32), Arg::F(ascale), Arg::I(nsplit as i32), Arg::I(want as i32)],
+                )?;
+                if nsplit > 1 {
+                    k.launch3(
+                        k.attention_combine,
+                        (c.n_heads as u32, 1, c.head_dim.div_ceil(32) as u32),
+                        32,
+                        0,
+                        &[Arg::P(s.att_part.ptr), Arg::P(out), Arg::I(0), Arg::P(cnt), Arg::I(c.n_heads as i32), Arg::I(c.head_dim as i32), Arg::I(nsplit as i32), Arg::I(want as i32)],
+                    )?;
+                }
+            }
+            b0 += m;
+        }
+        Ok(())
+    }
+
+    /// GHOST_INFER_QSA_CHECK=1: the chunk's lists against qsa_select on the host, from the GPU's own queries and
+    /// pooled keys (prompt batches; ties may differ by float order).
+    fn qsa_check(&self, s: &GpuSession, q: &crate::qwen4::Qsa, slot: usize, b0: usize, m: usize, rows: usize) -> Result<(), String> {
+        let k = &self.k;
+        let b = s.qsa.as_ref().unwrap();
+        let hd = q.head_dim;
+        let qd = q.heads * hd;
+        let last = s.pos + b0 + m - 1;
+        let blocks = (last + 1) / q.kpool;
+        let mut iq = vec![0f32; (b0 + m) * qd];
+        k.d2h(&mut iq, b.iq.ptr)?;
+        let mut pool = vec![0f32; blocks.max(1) * hd];
+        k.d2h(&mut pool, b.pool.at(slot))?;
+        let mut list = vec![0i32; m * rows];
+        k.d2h(&mut list, b.list.ptr)?;
+        let mut cnt = vec![0i32; m];
+        k.d2h(&mut cnt, b.cnt.ptr)?;
+        let mut bad = 0;
+        let mut first = String::new();
+        for r in 0..m {
+            let p = s.pos + b0 + r;
+            let host = crate::qwen4::qsa_select(q, &iq[(b0 + r) * qd..(b0 + r + 1) * qd], &pool, p).unwrap_or_else(|| (0..=p as u32).collect());
+            let mut gpu: Vec<u32> = list[r * rows..r * rows + cnt[r] as usize + 1].iter().map(|&x| x as u32).collect();
+            gpu.sort_unstable();
+            if gpu != host {
+                bad += 1;
+                if first.is_empty() {
+                    let diff = host.iter().filter(|x| gpu.binary_search(x).is_err()).count();
+                    first = format!("token at {p}: {} vs {} positions, {diff} differ", gpu.len(), host.len());
+                }
+            }
+        }
+        eprintln!("[qsa check layer slot {slot}, tokens {}..{}: {bad} of {m} lists differ {first}]", s.pos + b0, last + 1);
         Ok(())
     }
 
@@ -10770,9 +11071,14 @@ impl GpuModel {
             let (kc, vc) = (s.k_cache.at(slot), s.v_cache.at(slot));
             let (ks, vs) = (s.k_scale.at(slot), s.v_scale.at(slot));
             let qkv: Vec<(&GpuMatrix, usize)> = layer.qkv.iter().map(|(m, off)| (m, *off)).collect();
+            // Qwen4: the indexer's query heads and key end each row of s.gu (after [q | gate], k and v)
+            let idx_rows = match (&layer.qsa, c.qsa) {
+                (Some(_), Some(q)) => (q.heads + 1) * q.head_dim,
+                _ => 0,
+            };
             if c.attn_gated {
                 // [q | gate] per head, then k and v, into s.gu; split into the packed rows and the gates (s.h)
-                let rows = 2 * c.n_heads * hd + 2 * c.n_kv_heads * hd;
+                let rows = 2 * c.n_heads * hd + 2 * c.n_kv_heads * hd + idx_rows;
                 self.timed(2, || {
                     self.norm_matmul_lora(&layer.attn_norm, &qkv, &layer.lora.qkv, s.gu.ptr, rows, n, s)?;
                     k.launch(k.next_split_qgate, (n as u32, (c.n_heads + 2 * c.n_kv_heads) as u32), 128, 0, &[Arg::P(s.gu.ptr), Arg::I(rows as i32), Arg::P(s.qkv.ptr), Arg::P(s.h.ptr), Arg::I(c.n_heads as i32), Arg::I(c.n_kv_heads as i32), Arg::I(hd as i32)])
@@ -10793,10 +11099,25 @@ impl GpuModel {
                     &[Arg::P(s.qkv.ptr), Arg::P(qn), Arg::P(kn), Arg::P(kc), Arg::P(vc), Arg::P(ks), Arg::P(vs), Arg::I(s.pos as i32), Arg::P(posp), Arg::I(c.n_heads as i32), Arg::I(c.n_kv_heads as i32), Arg::I(hd as i32), Arg::I(c.rope_dim as i32), Arg::F(c.rope_base), Arg::P(self.rope_freqs.as_ref().map_or(0, |b| b.ptr)), Arg::I(c.rope_neox as i32), Arg::F(c.norm_eps)],
                 )
             })?;
+            if let (Some([qn, kn]), Some(q), Some(b)) = (&layer.qsa, c.qsa, s.qsa.as_ref()) {
+                if !c.attn_gated {
+                    return Err("sparse attention without gated attention".into());
+                }
+                let stride = 2 * c.n_heads * hd + 2 * c.n_kv_heads * hd + idx_rows;
+                let src = s.gu.at(4 * (stride - idx_rows));
+                let (raw, pool) = (b.raw.at(slot), b.pool.at(slot));
+                self.timed(4, || {
+                    let [index, pool_k, ..] = k.qsa;
+                    k.launch(index, (n as u32, (q.heads + 1) as u32), 128, 0, &[Arg::P(src), Arg::I(stride as i32), Arg::P(qn.ptr), Arg::P(b.iq.ptr), Arg::P(raw), Arg::I(s.pos as i32), Arg::P(posp), Arg::I(q.heads as i32), Arg::I(q.head_dim as i32), Arg::I(c.rope_dim as i32), Arg::F(c.rope_base), Arg::F(c.norm_eps)])?;
+                    k.launch(pool_k, (n as u32, 1), 128, 0, &[Arg::P(raw), Arg::P(pool), Arg::P(kn.ptr), Arg::I(s.pos as i32), Arg::P(posp), Arg::I(q.head_dim as i32), Arg::I(q.kpool as i32), Arg::I(c.rope_dim as i32), Arg::F(c.rope_base), Arg::F(c.norm_eps)])
+                })?;
+            }
             // wide heads: prompt batches through attention_wide; one-token steps and verify batches (the same
             // per token) through the split GQA kernel, which reads each kv row once for all its query heads
             let split = self.gqa_kernel() && hd == 256 && (n < TILED_MIN_BATCH || s.exact.get()) && !old_wide_attention();
-            if hd > ATT_MAX_HD && !split {
+            if layer.qsa.is_some() && self.qsa_sparse(s, n) {
+                self.timed(4, || self.qsa_attention(s, n, slot, (kc, vc, ks, vs), posp))?;
+            } else if hd > ATT_MAX_HD && !split {
                 let scale = 1.0 / (hd as f32).sqrt();
                 let g = c.n_heads / c.n_kv_heads;
                 // prompt batches: the tensor cores (f16 inputs, f32 sums: not attention_wide's bits); else groups
@@ -10994,6 +11315,7 @@ pub struct GpuSession {
     route_back: Option<MappedBuf>,
     route_in: Option<MappedBuf>,
     att_scr: DeviceBuf,    // the tiled verify attention's scores and weights (vfy_attention_fits models)
+    qsa: Option<QsaBufs>,  // Qwen4 sparse attention
     exact: std::cell::Cell<bool>, // this pass checks a draft: verify kernels, no prompt kernels
     /// Gated DeltaNet layers: every layer's convolution state, then every layer's recurrent state (f32); and
     /// copies of it at earlier positions (see model::Session::snapshot)
@@ -11080,6 +11402,52 @@ impl Drop for GpuSession {
 struct LayerCache {
     row: usize,
     layers: Vec<DeviceBuf>,
+}
+
+/// Tokens of a batch whose sparse-attention picks are made at once (scores, lists, gathered caches).
+const QSA_CHUNK: usize = 16;
+
+/// A session's sparse-attention buffers (Qwen4, see GpuModel::qsa_attention): per attention layer every
+/// position's raw indexer key and every finished block's pooled one (a block's row over its kpool positions' rows,
+/// so the first `pos` positions' rows hold the finished blocks); the batch's indexer queries; and per token of a
+/// chunk its block scores, its list of positions, their count less one, and the cache rows gathered in that order.
+struct QsaBufs {
+    raw: LayerCache,
+    pool: LayerCache,
+    iq: DeviceBuf,
+    scores: DeviceBuf,
+    list: DeviceBuf,
+    cnt: DeviceBuf,
+    gather: [DeviceBuf; 4],
+}
+
+impl QsaBufs {
+    /// Positions a token's list holds at most: its blocks, and its unfinished one.
+    fn rows(q: &crate::qwen4::Qsa) -> usize {
+        q.top_k + q.kpool
+    }
+
+    fn new(cfg: &Config, q: &crate::qwen4::Qsa, cap: usize, batch: usize) -> Result<QsaBufs, String> {
+        let layers = cfg.n_attn_layers();
+        let rows = Self::rows(q);
+        Ok(QsaBufs {
+            raw: LayerCache::new(4 * q.head_dim, layers, cap)?,
+            pool: LayerCache::new(4 * q.head_dim / q.kpool, layers, cap)?,
+            iq: DeviceBuf::alloc(4 * batch * q.heads * q.head_dim)?,
+            scores: DeviceBuf::alloc(4 * QSA_CHUNK * cap.div_ceil(q.kpool))?,
+            list: DeviceBuf::alloc(4 * QSA_CHUNK * rows)?,
+            cnt: DeviceBuf::alloc(4 * QSA_CHUNK)?,
+            gather: GpuSession::cache_rows(cfg).map(|r| DeviceBuf::alloc((QSA_CHUNK * rows * r).max(4))).into_iter().collect::<Result<Vec<_>, _>>()?.try_into().map_err(|_| "qsa buffers")?,
+        })
+    }
+
+    fn bytes(cfg: &Config, q: &crate::qwen4::Qsa, ctx: usize) -> usize {
+        let rows = Self::rows(q);
+        cfg.n_attn_layers() * ctx * (4 * q.head_dim + 4 * q.head_dim / q.kpool)
+            + 4 * max_batch(cfg) * q.heads * q.head_dim
+            + 4 * QSA_CHUNK * (ctx.div_ceil(q.kpool) + rows + 1)
+            + QSA_CHUNK * rows * GpuSession::cache_rows(cfg).iter().sum::<usize>()
+    }
 }
 
 impl LayerCache {
@@ -11205,6 +11573,10 @@ impl GpuSession {
             route_back: None,
             route_in: None,
             att_scr: att_scr?,
+            qsa: match cfg.qsa {
+                Some(q) => Some(QsaBufs::new(cfg, &q, cap, if one_row { 1 } else { max_batch(cfg) })?),
+                None => None,
+            },
             exact: Default::default(),
             logits: vec![0.0; cfg.vocab],
             rows: Vec::new(),
@@ -11216,6 +11588,11 @@ impl GpuSession {
         let keep = self.pos.min(cap);
         for c in [&mut self.k_cache, &mut self.v_cache, &mut self.k_scale, &mut self.v_scale] {
             c.resize(cap, keep)?;
+        }
+        if let (Some(b), Some(q)) = (self.qsa.as_mut(), cfg.qsa) {
+            b.raw.resize(cap, keep)?;
+            b.pool.resize(cap, keep)?;
+            b.scores = DeviceBuf::alloc(4 * QSA_CHUNK * cap.div_ceil(q.kpool))?;
         }
         let part = Self::sizes(cfg, cap)[3];
         if part != self.att_part.bytes {
@@ -11238,7 +11615,7 @@ impl GpuSession {
     /// Device memory of a session holding `ctx` positions: the DeltaNet states and the copy save_state keeps
     /// while guesses are checked (the snapshots live in system memory).
     fn bytes(cfg: &Config, ctx: usize) -> usize {
-        Self::sizes(cfg, ctx).iter().sum::<usize>() + cfg.n_attn_layers() * ctx * Self::cache_rows(cfg).iter().sum::<usize>() + 2 * Self::delta_bytes(cfg)
+        Self::sizes(cfg, ctx).iter().sum::<usize>() + cfg.n_attn_layers() * ctx * Self::cache_rows(cfg).iter().sum::<usize>() + 2 * Self::delta_bytes(cfg) + cfg.qsa.map_or(0, |q| QsaBufs::bytes(cfg, &q, ctx))
     }
 
     /// Bytes of every DeltaNet layer's states (0 for other models).
@@ -11317,7 +11694,7 @@ impl GpuSession {
     /// cache, and the DeltaNet states), to come back to with `load` after other prompts have replaced it.
     pub fn keep(&self) -> Result<SavedState, String> {
         let mut parts = Vec::new();
-        for c in [&self.k_cache, &self.v_cache, &self.k_scale, &self.v_scale] {
+        for c in [&self.k_cache, &self.v_cache, &self.k_scale, &self.v_scale].into_iter().chain(self.qsa.iter().flat_map(|b| [&b.raw, &b.pool])) {
             for b in &c.layers {
                 let h = HostBuf::alloc(self.pos * c.row)?;
                 h.copy_from(b.ptr)?;
@@ -11357,7 +11734,7 @@ impl GpuSession {
             return Err(format!("{} positions do not fit the {} the caches hold now", s.pos, self.cap));
         }
         let mut parts = s.parts.iter();
-        for c in [&self.k_cache, &self.v_cache, &self.k_scale, &self.v_scale] {
+        for c in [&self.k_cache, &self.v_cache, &self.k_scale, &self.v_scale].into_iter().chain(self.qsa.iter().flat_map(|b| [&b.raw, &b.pool])) {
             for b in &c.layers {
                 parts.next().ok_or("saved state of another model")?.copy_to(b.ptr)?;
             }

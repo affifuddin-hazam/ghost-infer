@@ -10,8 +10,9 @@
 //!   of 128, hashed from it and the one or two tokens before it, and adds a gated value and a dilated causal
 //!   convolution of it to the streams.
 //!
-//! Its attention layers are Qwen Sparse Attention: past `indexer.top_k` tokens they read only the best blocks
-//! of 4. Up to that many it is exactly dense attention, which is what runs here (the context is capped there).
+//! Its attention layers are Qwen Sparse Attention (QSA): a small indexer scores the blocks of `kpool` (4) tokens
+//! that end at or before a token (each block by one pooled key), and the token attends to the best `top_k / kpool`
+//! (512) blocks plus its own unfinished block. Up to `top_k` tokens that is every token: dense attention.
 
 use crate::gguf::{Gguf, Value};
 use crate::quant::{dot_f32, Matrix, QuantizedBatch};
@@ -350,4 +351,80 @@ impl<'a> PleLayer<'a> {
         }
         prev.copy_from_slice(&new_prev);
     }
+}
+
+/// QSA's sizes (from the GGUF's attention.indexer.* keys).
+#[derive(Debug, Clone, Copy)]
+pub struct Qsa {
+    pub heads: usize,
+    pub head_dim: usize,
+    /// tokens a query attends to at most (besides its unfinished block): top_k / kpool blocks
+    pub top_k: usize,
+    pub kpool: usize,
+}
+
+impl Qsa {
+    pub fn from_gguf(g: &Gguf, arch: &str) -> Option<Qsa> {
+        let u = |k: &str| g.get(&format!("{arch}.{k}")).and_then(Value::as_u64).map(|v| v as usize);
+        let kpool = match g.get(&format!("{arch}.attention.compress_ratios")) {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_u64).find(|&r| r > 0).map(|r| r as usize),
+            _ => None,
+        }?;
+        // GHOST_INFER_QSA_TOPK: another budget (as llama.cpp's --override-kv <arch>.attention.indexer.top_k=int:N),
+        // to check the sparse selection on short prompts
+        let top_k = std::env::var("GHOST_INFER_QSA_TOPK").ok().and_then(|v| v.parse().ok()).or(u("attention.indexer.top_k"))?;
+        let q = Qsa { heads: u("attention.indexer.head_count")?, head_dim: u("attention.indexer.key_length")?, top_k, kpool };
+        (q.kpool > 1 && q.top_k % q.kpool == 0 && q.heads > 0 && q.head_dim > 0).then_some(q)
+    }
+
+    /// Blocks a query keeps at most.
+    pub fn top_pools(&self) -> usize {
+        self.top_k / self.kpool
+    }
+}
+
+/// An attention layer's indexer: its own small query (heads x head_dim) and key (head_dim) from the block's input.
+pub struct Indexer<'a> {
+    pub q: Matrix<'a>,
+    pub k: Matrix<'a>,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+}
+
+impl<'a> Indexer<'a> {
+    pub fn load(g: &'a Gguf, l: usize, qsa: &Qsa, dim: usize) -> Result<Indexer<'a>, String> {
+        let n = |s: &str| format!("blk.{l}.indexer.{s}.weight");
+        let ix = Indexer { q: crate::model::matrix_of(g, &n("q_proj"))?, k: crate::model::matrix_of(g, &n("k_proj"))?, q_norm: crate::model::vector_of(g, &n("q_norm"))?, k_norm: crate::model::vector_of(g, &n("k_norm"))? };
+        if ix.q.cols != dim || ix.q.rows != qsa.heads * qsa.head_dim || ix.k.cols != dim || ix.k.rows != qsa.head_dim || ix.q_norm.len() != qsa.head_dim || ix.k_norm.len() != qsa.head_dim {
+            return Err(format!("layer {l}: indexer shapes do not match"));
+        }
+        Ok(ix)
+    }
+}
+
+/// The positions a query at `p` attends to when it has more blocks than it keeps: the best `top_pools` blocks
+/// (by sum over the heads of relu(q_h . k_block) / sqrt(head_dim)) and its unfinished block's tokens, in order.
+/// None: every position up to p (dense).
+pub fn qsa_select(qsa: &Qsa, q: &[f32], pooled: &[f32], p: usize) -> Option<Vec<u32>> {
+    let (kp, hd) = (qsa.kpool, qsa.head_dim);
+    let nv = (p + 1) / kp;
+    // GHOST_INFER_QSA_DENSE=1: every position (only to compare)
+    if nv <= qsa.top_pools() || std::env::var_os("GHOST_INFER_QSA_DENSE").is_some() {
+        return None;
+    }
+    let scale = 1.0 / (hd as f32).sqrt();
+    let mut scored: Vec<(f32, u32)> = (0..nv)
+        .map(|b| {
+            let k = &pooled[b * hd..(b + 1) * hd];
+            let s: f32 = q.chunks_exact(hd).map(|qh| dot_f32(qh, k).max(0.0) * scale).sum();
+            (s, b as u32)
+        })
+        .collect();
+    let top = qsa.top_pools();
+    scored.select_nth_unstable_by(top - 1, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let mut out: Vec<u32> = scored[..top].iter().flat_map(|&(_, b)| (0..kp as u32).map(move |i| b * kp as u32 + i)).collect();
+    let tail = (p + 1) % kp;
+    out.extend((p + 1 - tail..=p).map(|t| t as u32));
+    out.sort_unstable();
+    Some(out)
 }

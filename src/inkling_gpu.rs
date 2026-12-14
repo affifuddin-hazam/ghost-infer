@@ -1350,6 +1350,7 @@ impl<'a> GpuInkling<'a> {
             attn_gated: false,
             hc: None,
             ple: None,
+            qsa: None,
         };
         let k = Arc::new(Kernels::compile_on(false, false)?);
         eprintln!("[vram free after kernels: {} MB]", free_vram()? >> 20);

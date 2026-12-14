@@ -1309,7 +1309,8 @@ fn argmax(logits: &[f32]) -> u32 {
 
 fn top(path: &PathBuf, text: &str, gpu: bool) -> Result<(), String> {
     let g = Gguf::open(path)?;
-    let mut engine = load(&g, gpu, 4096)?;
+    // room for long prompts too (a token is rarely under two characters)
+    let mut engine = load(&g, gpu, (text.len() / 2 + 64).max(4096))?;
     let ids = engine.tok.encode(text);
     engine.backend.prefill(&ids)?;
     let logits = engine.backend.logits();

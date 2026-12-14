@@ -53,6 +53,8 @@ pub struct Config {
     pub attn_gated: bool,
     /// qwen4exp: hyper-connections in place of the norms (see qwen4.rs), and its n-gram table layer
     pub hc: Option<crate::qwen4::Hc>,
+    /// qwen4exp: sparse attention's indexer sizes (None: dense attention)
+    pub qsa: Option<crate::qwen4::Qsa>,
     pub ple: Option<crate::qwen4::Ple>,
 }
 
@@ -210,7 +212,7 @@ impl Config {
             // not every GGUF has <arch>.vocab_size; the embedding table always says
             vocab,
             // Qwen4's sparse attention is dense up to its token budget, and only that is implemented
-            max_ctx: if qwen4 { need("context_length")?.min(u("attention.indexer.top_k").unwrap_or(2048)) } else { need("context_length")? },
+            max_ctx: need("context_length")?,
             rope_dim: u("rope.dimension_count").unwrap_or(head_dim),
             rope_base: f("rope.freq_base").unwrap_or(10_000.0),
             rope_neox: arch.starts_with("qwen3") || qwen4,
@@ -236,6 +238,7 @@ impl Config {
             attn_gated: next,
             hc: None,
             ple: None,
+            qsa: None,
         };
         let mut cfg = cfg;
         if qwen4 {
@@ -244,6 +247,11 @@ impl Config {
                 return Err("the PLE layer is not a DeltaNet layer".into());
             }
             (cfg.hc, cfg.ple) = (Some(hc), ple);
+            cfg.qsa = crate::qwen4::Qsa::from_gguf(g, &arch);
+            // without an indexer the model only works within its budget (Qwen Sparse Attention is dense up to it)
+            if cfg.qsa.is_none() {
+                cfg.max_ctx = cfg.max_ctx.min(u("attention.indexer.top_k").unwrap_or(2048));
+            }
         }
         if cfg.rope_freqs.as_ref().is_some_and(|f| f.len() != cfg.rope_dim / 2) {
             return Err(format!("rope_freqs holds {} values, not one per rotated pair ({})", cfg.rope_freqs.as_ref().unwrap().len(), cfg.rope_dim / 2));
@@ -310,6 +318,8 @@ struct Layer<'a> {
     /// qwen4exp: the mixers before the attention and the feed-forward (its norms are empty), and the PLE layer's weights
     hc: Option<[crate::qwen4::HcMix<'a>; 2]>,
     ple: Option<crate::qwen4::PleLayer<'a>>,
+    /// qwen4exp: an attention layer's indexer (sparse attention past the budget)
+    indexer: Option<crate::qwen4::Indexer<'a>>,
 }
 
 /// A Gated DeltaNet layer's weights (see `Delta`).
@@ -693,12 +703,16 @@ impl<'a> Model<'a> {
                     Some(pl) => Some(crate::qwen4::PleLayer::load(g, i, pl, hc, cfg.dim)?),
                     None => None,
                 };
-                layers.push(Layer { attn_norm: Vec::new(), attn, wo, ffn_norm: Vec::new(), ffn, lora: Default::default(), hc: Some([mix("attn")?, mix("ffn")?]), ple });
+                let indexer = match cfg.qsa.as_ref().filter(|_| !cfg.recurrent(i)) {
+                    Some(q) => Some(crate::qwen4::Indexer::load(g, i, q, cfg.dim)?),
+                    None => None,
+                };
+                layers.push(Layer { attn_norm: Vec::new(), attn, wo, ffn_norm: Vec::new(), ffn, lora: Default::default(), hc: Some([mix("attn")?, mix("ffn")?]), ple, indexer });
                 continue;
             }
             // qwen3next names the norm before the feed-forward after the attention it follows
             let ffn_norm = if g.tensor(&p("ffn_norm")).is_some() { vector(g, &p("ffn_norm"))? } else { vector(g, &p("post_attention_norm"))? };
-            layers.push(Layer { attn_norm: vector(g, &p("attn_norm"))?, attn, wo, ffn_norm, ffn, lora: Default::default(), hc: None, ple: None });
+            layers.push(Layer { attn_norm: vector(g, &p("attn_norm"))?, attn, wo, ffn_norm, ffn, lora: Default::default(), hc: None, ple: None, indexer: None });
         }
         // small models tie the output projection to the embedding table
         let output = if g.tensor("output.weight").is_some() { matrix(g, "output.weight")? } else { token_embd };
@@ -814,6 +828,14 @@ pub struct Session {
     xhc: Vec<f32>,
     hc_inj: Vec<f32>,
     hcs: crate::qwen4::HcScratch,
+    /// qwen4exp sparse attention: per attention layer, every position's raw indexer key and every finished
+    /// block's pooled one; the batch's indexer queries and keys; per token of the batch, the positions it
+    /// attends to (empty: all of them)
+    idx_raw: Vec<f32>,
+    idx_pool: Vec<f32>,
+    idx_q: Vec<f32>,
+    idx_k: Vec<f32>,
+    qsa_sel: Vec<Vec<u32>>,
 }
 
 impl Session {
@@ -859,6 +881,11 @@ impl Session {
             xhc: Vec::new(),
             hc_inj: Vec::new(),
             hcs: Default::default(),
+            idx_raw: vec![0.0; cfg.qsa.map_or(0, |q| cfg.n_attn_layers() * ctx * q.head_dim)],
+            idx_pool: vec![0.0; cfg.qsa.map_or(0, |q| cfg.n_attn_layers() * ctx.div_ceil(q.kpool) * q.head_dim)],
+            idx_q: Vec::new(),
+            idx_k: Vec::new(),
+            qsa_sel: Vec::new(),
         }
     }
 
@@ -1164,6 +1191,10 @@ impl Model<'_> {
                         s.k_cache[at..at + n * kv_dim].copy_from_slice(&s.k);
                         s.v_cache[at..at + n * kv_dim].copy_from_slice(&s.v);
                     });
+                    s.qsa_sel.clear();
+                    if let (Some(ix), Some(qsa)) = (&layer.indexer, c.qsa.as_ref()) {
+                        profile::time(4, || self.indexer(ix, qsa, s, c.slot(l), n));
+                    }
                 }
                 Attn::Mla { wq_a, wq, wkv_a, kv_a_norm, k_b, .. } => profile::time(2, || self.mla_in(s, n, k_base, v_base, wq_a.as_ref(), wq, wkv_a, kv_a_norm, k_b)),
                 Attn::Delta(d) => profile::time(2, || self.delta_net(d, s, l, n, lf.attn_in)),
@@ -1454,6 +1485,44 @@ impl Model<'_> {
 
     /// Causal multi-head attention for the batch, reading keys/values from the cache. Each kv head has
     /// `kd`-wide keys and `vd`-wide values (equal, except for latent attention).
+    /// Qwen4's indexer for the batch (see qwen4::qsa_select): its queries (normed, rotated), the raw keys into the
+    /// layer's cache, the blocks the batch finishes pooled (mean, norm, rotated to their first position), and per
+    /// token the positions it attends to when it has more blocks than it keeps (s.qsa_sel).
+    fn indexer(&self, ix: &crate::qwen4::Indexer, qsa: &crate::qwen4::Qsa, s: &mut Session, slot: usize, n: usize) {
+        let c = &self.cfg;
+        let (hd, kp, pos0) = (qsa.head_dim, qsa.kpool, s.pos);
+        let ctx = s.ctx;
+        let qd = qsa.heads * hd;
+        s.idx_q.resize(n * qd, 0.0);
+        s.idx_k.resize(n * hd, 0.0);
+        matmul_many(&mut [(&ix.q, &mut s.idx_q[..]), (&ix.k, &mut s.idx_k[..])], &s.xb, &s.xq);
+        rms_norm_inplace(&mut s.idx_q, &ix.q_norm, c.norm_eps);
+        for b in 0..n {
+            rope(&mut s.idx_q[b * qd..(b + 1) * qd], hd, c.rope_dim, pos0 + b, &s.rope_inv_freq, c.rope_neox);
+        }
+        let raw = &mut s.idx_raw[slot * ctx * hd..(slot + 1) * ctx * hd];
+        raw[pos0 * hd..(pos0 + n) * hd].copy_from_slice(&s.idx_k[..n * hd]);
+        let pool = &mut s.idx_pool[slot * ctx.div_ceil(kp) * hd..(slot + 1) * ctx.div_ceil(kp) * hd];
+        for p in pos0..pos0 + n {
+            if (p + 1) % kp != 0 {
+                continue;
+            }
+            let b = p / kp;
+            let mut v = vec![0f32; hd];
+            for t in b * kp..(b + 1) * kp {
+                for (o, x) in v.iter_mut().zip(&raw[t * hd..(t + 1) * hd]) {
+                    *o += x;
+                }
+            }
+            v.iter_mut().for_each(|x| *x /= kp as f32);
+            rms_norm_inplace(&mut v, &ix.k_norm, c.norm_eps);
+            rope(&mut v, hd, c.rope_dim, b * kp, &s.rope_inv_freq, c.rope_neox);
+            pool[b * hd..(b + 1) * hd].copy_from_slice(&v);
+        }
+        let (q, pool) = (&s.idx_q, &*pool);
+        s.qsa_sel = (0..n).into_par_iter().map(|b| crate::qwen4::qsa_select(qsa, &q[b * qd..(b + 1) * qd], pool, pos0 + b).unwrap_or_default()).collect();
+    }
+
     fn attention(&self, s: &mut Session, k_base: usize, v_base: usize, n: usize) {
         let c = &self.cfg;
         let (kd, vd, scale) = c.att_dims();
@@ -1464,7 +1533,11 @@ impl Model<'_> {
         let k_cache = &s.k_cache[k_base..k_base + (pos0 + n) * k_row];
         let v_cache = &s.v_cache[v_base..v_base + (pos0 + n) * v_row];
         let q = if c.mla.is_some() { &s.qa } else { &s.q };
-        let span_of = |b: usize| pos0 + b + 1; // causal: token b sees positions 0..=pos0+b
+        // causal: token b sees positions 0..=pos0+b, or (Qwen4's sparse attention) the ones listed for it
+        let sel = &s.qsa_sel;
+        let listed = |b: usize| sel.get(b).filter(|l| !l.is_empty());
+        let span_of = |b: usize| listed(b).map_or(pos0 + b + 1, |l| l.len());
+        let at = |b: usize, t: usize| listed(b).map_or(t, |l| l[t] as usize);
 
         // Work unit = (token, kv head, slice of the context). The `group` query heads sharing a kv head
         // are adjacent in q and att_out, so each key/value row is read once for all of them. When there
@@ -1496,7 +1569,8 @@ impl Model<'_> {
             }
             scores.resize(group * len, 0.0);
             for t in t0..t1 {
-                let kt = &k_cache[t * k_row + kvh * kd..t * k_row + (kvh + 1) * kd];
+                let r = at(b, t);
+                let kt = &k_cache[r * k_row + kvh * kd..r * k_row + (kvh + 1) * kd];
                 for (g, qh) in qs.chunks_exact(kd).enumerate() {
                     scores[g * len + (t - t0)] = dot_f32(qh, kt) * scale;
                 }
@@ -1512,7 +1586,8 @@ impl Model<'_> {
                 stats[2 * g + 1] = total;
             }
             for t in t0..t1 {
-                let vt = &v_cache[t * v_row + kvh * vd..t * v_row + (kvh + 1) * vd];
+                let r = at(b, t);
+                let vt = &v_cache[r * v_row + kvh * vd..r * v_row + (kvh + 1) * vd];
                 for (g, oh) in out.chunks_exact_mut(vd).enumerate() {
                     let w = scores[g * len + (t - t0)];
                     for (o, v) in oh.iter_mut().zip(vt) {
