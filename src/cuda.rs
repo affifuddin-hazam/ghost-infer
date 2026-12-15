@@ -2738,7 +2738,9 @@ __global__ void __launch_bounds__(128) attention_prefill_tc256(ATT_TC_ARGS) { at
 __global__ void __launch_bounds__(128) attention_decode_tc256(const float* __restrict__ qkv, const kv_t* __restrict__ kc, const kv_t* __restrict__ vc,
                                                               const float* __restrict__ ks, const float* __restrict__ vs,
                                                               float* __restrict__ part, float* __restrict__ out, int pos0, const int* __restrict__ posp,
-                                                              int n_heads, int n_kv, int hd, float scale, int nsplit, int want) {
+                                                              int n_heads, int n_kv, int hd, float scale, int nsplit, int want,
+                                                              const int* __restrict__ lspan, const int* __restrict__ llist, int lrows) {
+    // lspan (Qwen4's sparse attention): token b attends to lspan[b] + 1 cache rows, the positions llist[b * lrows ..]
     constexpr int HD = 256;
     constexpr float VSCALE_BIAS = 1024.f, LN2 = 0.6931471805599453f;
     __shared__ float wo[2][HD / 8][32]; // a warp's results, [pair][tile][lane]: no bank conflicts
@@ -2746,7 +2748,9 @@ __global__ void __launch_bounds__(128) attention_decode_tc256(const float* __res
     if (posp) pos0 = *posp;
     int kvh = blockIdx.x, b = blockIdx.y, s = blockIdx.z;
     int G = n_heads / n_kv;
-    int span = pos0 + b + 1;
+    int span = lspan ? lspan[b] + 1 : pos0 + b + 1;
+    const int* lrow = lspan ? llist + (size_t)b * lrows : nullptr;
+    #define ROW(x) (lrow ? lrow[x] : (x)) // the cache row of the token's x-th position
     int chunk = att_chunk_for(span, want);
     int t0 = s * chunk, len = min(span, t0 + chunk) - t0;
     int q_dim = n_heads * HD, kv_dim = n_kv * HD;
@@ -2783,7 +2787,7 @@ __global__ void __launch_bounds__(128) attention_decode_tc256(const float* __res
         {
 #ifdef KV4
             // values 64i + 16q.. (16 of them: 8 bytes, one scale) for i = 0..3
-            int kp = t0 + min(tt + g, len - 1);
+            int kp = ROW(t0 + min(tt + g, len - 1));
             const kv_t* krow = KV_ROWP(kc, kp, kv_dim, kvh, HD);
             const unsigned short* ksr = reinterpret_cast<const unsigned short*>(KV_SROWP(ks, kp, n_kv, kvh, HD));
             uint2 kw[4];
@@ -2791,7 +2795,7 @@ __global__ void __launch_bounds__(128) attention_decode_tc256(const float* __res
             #pragma unroll
             for (int i = 0; i < 4; i++) { kw[i] = *reinterpret_cast<const uint2*>(krow + 32 * i + 8 * q); kd[i] = h2f(ksr[2 * i + (q >> 1)]); }
 #else
-            const uint4* krow = reinterpret_cast<const uint4*>(kbase + (size_t)(t0 + min(tt + g, len - 1)) * kv_dim + 16 * q);
+            const uint4* krow = reinterpret_cast<const uint4*>(kbase + (size_t)ROW(t0 + min(tt + g, len - 1)) * kv_dim + 16 * q);
             uint4 kw[4] = {krow[0], krow[4], krow[8], krow[12]}; // bytes 64i + 16q
 #endif
             #pragma unroll
@@ -2812,8 +2816,8 @@ __global__ void __launch_bounds__(128) attention_decode_tc256(const float* __res
         }
         // this thread's scores: row g, positions tt + 2q, +1
         int pa = tt + 2 * q;
-        float s0 = pa < len ? sc[0] * KV_SCALE(ks, t0 + pa, n_kv, kvh) : NEG_INF;
-        float s1 = pa + 1 < len ? sc[1] * KV_SCALE(ks, t0 + pa + 1, n_kv, kvh) : NEG_INF;
+        float s0 = pa < len ? sc[0] * KV_SCALE(ks, ROW(t0 + pa), n_kv, kvh) : NEG_INF;
+        float s1 = pa + 1 < len ? sc[1] * KV_SCALE(ks, ROW(t0 + pa + 1), n_kv, kvh) : NEG_INF;
         float mx = fmaxf(s0, s1);
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 1));
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2)); // position tt is in every tile: finite
@@ -2821,13 +2825,13 @@ __global__ void __launch_bounds__(128) attention_decode_tc256(const float* __res
         float p0 = exp2f(s0 - mn), p1 = exp2f(s1 - mn);
         m = mn;
         l = l * alpha + p0 + p1;
-        float v0 = pa < len ? KV_SCALE(vs, t0 + pa, n_kv, kvh) * VSCALE_BIAS : 0.f;
-        float v1 = pa + 1 < len ? KV_SCALE(vs, t0 + pa + 1, n_kv, kvh) * VSCALE_BIAS : 0.f;
+        float v0 = pa < len ? KV_SCALE(vs, ROW(t0 + pa), n_kv, kvh) * VSCALE_BIAS : 0.f;
+        float v1 = pa + 1 < len ? KV_SCALE(vs, ROW(t0 + pa + 1), n_kv, kvh) * VSCALE_BIAS : 0.f;
         unsigned pf = pack_h2(p0 * v0, p1 * v1); // A fragment: row g, positions 2q, 2q + 1
         // V: B fragment of tile d = rows pa, pa + 1 at 128(d / 16) + 16g + d % 16: 2 x 16 bytes of each
 #ifdef KV4
         // values 128i + 16g.. of rows pa, pa + 1 (8 bytes and one scale each) for i = 0, 1
-        int pa0 = t0 + min(pa, len - 1), pb0 = t0 + min(pa + 1, len - 1);
+        int pa0 = ROW(t0 + min(pa, len - 1)), pb0 = ROW(t0 + min(pa + 1, len - 1));
         const kv_t* va = KV_ROWP(vc, pa0, kv_dim, kvh, HD);
         const kv_t* vb = KV_ROWP(vc, pb0, kv_dim, kvh, HD);
         const unsigned short* vsa = reinterpret_cast<const unsigned short*>(KV_SROWP(vs, pa0, n_kv, kvh, HD));
@@ -2836,8 +2840,9 @@ __global__ void __launch_bounds__(128) attention_decode_tc256(const float* __res
         uint2 b8[2] = {*reinterpret_cast<const uint2*>(vb + 8 * g), *reinterpret_cast<const uint2*>(vb + 64 + 8 * g)};
         float ad[2] = {h2f(vsa[g >> 1]), h2f(vsa[4 + (g >> 1)])}, bd[2] = {h2f(vsb[g >> 1]), h2f(vsb[4 + (g >> 1)])};
 #else
-        const uint4* va = reinterpret_cast<const uint4*>(vbase + (size_t)(t0 + min(pa, len - 1)) * kv_dim + 16 * g);
-        const uint4* vb = reinterpret_cast<const uint4*>(vbase + (size_t)(t0 + min(pa + 1, len - 1)) * kv_dim + 16 * g);
+        const uint4* va = reinterpret_cast<const uint4*>(vbase + (size_t)ROW(t0 + min(pa, len - 1)) * kv_dim + 16 * g);
+        const uint4* vb = reinterpret_cast<const uint4*>(vbase + (size_t)ROW(t0 + min(pa + 1, len - 1)) * kv_dim + 16 * g);
+    #undef ROW
         uint4 a4[2] = {va[0], va[8]}, b4[2] = {vb[0], vb[8]}; // bytes 128i + 16g
 #endif
         #pragma unroll
@@ -2907,14 +2912,14 @@ __global__ void __launch_bounds__(128) attention_decode_tc256(const float* __res
 // Flash-decoding attention, part 2: merge the slices of each (head, token) into the normalised output.
 #define COMBINE_MAX 2048 // slices whose weights fit in shared memory (more: computed where used)
 __global__ void attention_combine(const float* __restrict__ part, float* __restrict__ out,
-                                  int pos0, const int* __restrict__ posp, int n_heads, int hd, int nsplit, int want) {
+                                  int pos0, const int* __restrict__ posp, int n_heads, int hd, int nsplit, int want, const int* __restrict__ lspan) {
     // one warp per (head, token, 32 output dimensions): the slices' max score, each slice's weight
     // exp(max_s - max) once, the exp-sums weighted in slice order, then each dimension in slice order
     if (posp) pos0 = *posp;
     __shared__ float wsh[COMBINE_MAX];
     __shared__ float inv_sh;
     int h = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
-    int span = pos0 + b + 1;
+    int span = lspan ? lspan[b] + 1 : pos0 + b + 1; // lspan: as attention_decode_tc256's
     int chunk = att_chunk_for(span, want);
     int used = min(nsplit, (span + chunk - 1) / chunk);
     const float* p = part + ((size_t)b * n_heads + h) * nsplit * (hd + 2);
@@ -9480,7 +9485,8 @@ impl GpuModel {
                 (heads as u32, m as u32, nsplit as u32),
                 128,
                 0,
-                &[Arg::P(qkv), Arg::P(kc), Arg::P(vc), Arg::P(ks), Arg::P(vs), Arg::P(s.att_part.ptr), Arg::P(out), Arg::I(pos0 as i32), Arg::P(posp), Arg::I(c.n_heads as i32), Arg::I(c.n_kv_heads as i32), Arg::I(c.head_dim as i32), Arg::F(scale), Arg::I(nsplit as i32), Arg::I(want as i32)],
+                // (attention_decode_tc256's per-token lists unused; the other kernels take no such arguments)
+                &[Arg::P(qkv), Arg::P(kc), Arg::P(vc), Arg::P(ks), Arg::P(vs), Arg::P(s.att_part.ptr), Arg::P(out), Arg::I(pos0 as i32), Arg::P(posp), Arg::I(c.n_heads as i32), Arg::I(c.n_kv_heads as i32), Arg::I(c.head_dim as i32), Arg::F(scale), Arg::I(nsplit as i32), Arg::I(want as i32), Arg::P(0), Arg::P(0), Arg::I(0)],
             )?;
             }
             if nsplit > 1 {
@@ -9489,7 +9495,7 @@ impl GpuModel {
                     (c.n_heads as u32, m as u32, c.head_dim.div_ceil(32) as u32),
                     32,
                     0,
-                    &[Arg::P(s.att_part.ptr), Arg::P(out), Arg::I(pos0 as i32), Arg::P(posp), Arg::I(c.n_heads as i32), Arg::I(c.head_dim as i32), Arg::I(nsplit as i32), Arg::I(want as i32)],
+                    &[Arg::P(s.att_part.ptr), Arg::P(out), Arg::I(pos0 as i32), Arg::P(posp), Arg::I(c.n_heads as i32), Arg::I(c.head_dim as i32), Arg::I(nsplit as i32), Arg::I(want as i32), Arg::P(0)],
                 )?;
             }
             b0 += m;
@@ -9529,16 +9535,49 @@ impl GpuModel {
         let tc = k.attention_decode_tc256.filter(|_| c.head_dim == 256 && self.gqa_kernel());
         let (func, heads) = if let Some(f) = tc { (f, c.n_kv_heads) } else if self.gqa_kernel() { (k.attention_partial_gqa, c.n_kv_heads) } else { (k.attention_partial, c.n_heads) };
         let ascale = 1.0 / (c.head_dim as f32).sqrt();
+        // GHOST_INFER_QSA_GATHER=1: gathered rows, a token at a time (to compare)
+        static GATHER: OnceLock<bool> = OnceLock::new();
+        let batched = tc.is_some() && !*GATHER.get_or_init(|| std::env::var_os("GHOST_INFER_QSA_GATHER").is_some());
         let mut b0 = 0;
         while b0 < n {
             let m = (n - b0).min(QSA_CHUNK);
-            k.launch(score, (nb.div_ceil(8) as u32, m as u32), 256, 0, &[Arg::P(b.iq.ptr), Arg::P(b.pool.at(slot)), Arg::P(b.scores.ptr), Arg::I(nb as i32), Arg::I(s.pos as i32), Arg::P(posp), Arg::I(b0 as i32), Arg::I(q.heads as i32), Arg::I(q.head_dim as i32), Arg::I(q.kpool as i32), Arg::F(scale)])?;
-            k.launch(select, (m as u32, 1), 1024, 0, &[Arg::P(b.scores.ptr), Arg::I(nb as i32), Arg::P(b.list.ptr), Arg::I(rows as i32), Arg::P(b.cnt.ptr), Arg::I(s.pos as i32), Arg::P(posp), Arg::I(b0 as i32), Arg::I(q.top_pools() as i32), Arg::I(q.kpool as i32)])?;
+            self.timed(10, || {
+                k.launch(score, (nb.div_ceil(8) as u32, m as u32), 256, 0, &[Arg::P(b.iq.ptr), Arg::P(b.pool.at(slot)), Arg::P(b.scores.ptr), Arg::I(nb as i32), Arg::I(s.pos as i32), Arg::P(posp), Arg::I(b0 as i32), Arg::I(q.heads as i32), Arg::I(q.head_dim as i32), Arg::I(q.kpool as i32), Arg::F(scale)])?;
+                k.launch(select, (m as u32, 1), 1024, 0, &[Arg::P(b.scores.ptr), Arg::I(nb as i32), Arg::P(b.list.ptr), Arg::I(rows as i32), Arg::P(b.cnt.ptr), Arg::I(s.pos as i32), Arg::P(posp), Arg::I(b0 as i32), Arg::I(q.top_pools() as i32), Arg::I(q.kpool as i32)])
+            })?;
             if std::env::var_os("GHOST_INFER_QSA_CHECK").is_some() && posp == 0 {
                 self.qsa_check(s, &q, slot, b0, m, rows)?;
             }
             let [gk, gv, gks, gvs] = &b.gather;
-            k.launch(gather, (rows as u32, m as u32), 128, 0, &[Arg::P(b.list.ptr), Arg::I(rows as i32), Arg::P(b.cnt.ptr), Arg::P(kc), Arg::P(vc), Arg::P(ks), Arg::P(vs), Arg::P(gk.ptr), Arg::P(gv.ptr), Arg::P(gks.ptr), Arg::P(gvs.ptr), Arg::I(kb as i32), Arg::I(vb as i32), Arg::I(ksb as i32), Arg::I(vsb as i32), Arg::I(rows as i32)])?;
+            // (the tensor-core kernel reads the listed rows in place; the others read them gathered)
+            if !batched {
+            self.timed(11, || k.launch(gather, (rows as u32, m as u32), 128, 0, &[Arg::P(b.list.ptr), Arg::I(rows as i32), Arg::P(b.cnt.ptr), Arg::P(kc), Arg::P(vc), Arg::P(ks), Arg::P(vs), Arg::P(gk.ptr), Arg::P(gv.ptr), Arg::P(gks.ptr), Arg::P(gvs.ptr), Arg::I(kb as i32), Arg::I(vb as i32), Arg::I(ksb as i32), Arg::I(vsb as i32), Arg::I(rows as i32)]))?;
+            }
+            if batched {
+                // the whole chunk in one launch, each token on its own rows and span
+                let (qkv, out) = (s.qkv.at(b0 * row), s.att.at(b0 * q_dim * 4));
+                self.timed(12, || {
+                k.launch3(
+                    func,
+                    (heads as u32, m as u32, nsplit as u32),
+                    128,
+                    0,
+                    &[Arg::P(qkv), Arg::P(kc), Arg::P(vc), Arg::P(ks), Arg::P(vs), Arg::P(s.att_part.ptr), Arg::P(out), Arg::I(0), Arg::P(0), Arg::I(c.n_heads as i32), Arg::I(c.n_kv_heads as i32), Arg::I(c.head_dim as i32), Arg::F(ascale), Arg::I(nsplit as i32), Arg::I(want as i32), Arg::P(b.cnt.ptr), Arg::P(b.list.ptr), Arg::I(rows as i32)],
+                )?;
+                if nsplit > 1 {
+                    k.launch3(
+                        k.attention_combine,
+                        (c.n_heads as u32, m as u32, c.head_dim.div_ceil(32) as u32),
+                        32,
+                        0,
+                        &[Arg::P(s.att_part.ptr), Arg::P(out), Arg::I(0), Arg::P(0), Arg::I(c.n_heads as i32), Arg::I(c.head_dim as i32), Arg::I(nsplit as i32), Arg::I(want as i32), Arg::P(b.cnt.ptr)],
+                    )?;
+                }
+                Ok(())
+                })?;
+                b0 += m;
+                continue;
+            }
             for r in 0..m {
                 let t = b0 + r;
                 let (qkv, out, cnt) = (s.qkv.at(t * row), s.att.at(t * q_dim * 4), b.cnt.at(4 * r));
@@ -9548,7 +9587,7 @@ impl GpuModel {
                     (heads as u32, 1, nsplit as u32),
                     128,
                     0,
-                    &[Arg::P(qkv), Arg::P(caches[0]), Arg::P(caches[1]), Arg::P(caches[2]), Arg::P(caches[3]), Arg::P(s.att_part.ptr), Arg::P(out), Arg::I(0), Arg::P(cnt), Arg::I(c.n_heads as i32), Arg::I(c.n_kv_heads as i32), Arg::I(c.head_dim as i32), Arg::F(ascale), Arg::I(nsplit as i32), Arg::I(want as i32)],
+                    &[Arg::P(qkv), Arg::P(caches[0]), Arg::P(caches[1]), Arg::P(caches[2]), Arg::P(caches[3]), Arg::P(s.att_part.ptr), Arg::P(out), Arg::I(0), Arg::P(cnt), Arg::I(c.n_heads as i32), Arg::I(c.n_kv_heads as i32), Arg::I(c.head_dim as i32), Arg::F(ascale), Arg::I(nsplit as i32), Arg::I(want as i32), Arg::P(0), Arg::P(0), Arg::I(0)],
                 )?;
                 if nsplit > 1 {
                     k.launch3(
@@ -9556,7 +9595,7 @@ impl GpuModel {
                         (c.n_heads as u32, 1, c.head_dim.div_ceil(32) as u32),
                         32,
                         0,
-                        &[Arg::P(s.att_part.ptr), Arg::P(out), Arg::I(0), Arg::P(cnt), Arg::I(c.n_heads as i32), Arg::I(c.head_dim as i32), Arg::I(nsplit as i32), Arg::I(want as i32)],
+                        &[Arg::P(s.att_part.ptr), Arg::P(out), Arg::I(0), Arg::P(cnt), Arg::I(c.n_heads as i32), Arg::I(c.head_dim as i32), Arg::I(nsplit as i32), Arg::I(want as i32), Arg::P(0)],
                     )?;
                 }
             }
@@ -11405,7 +11444,7 @@ struct LayerCache {
 }
 
 /// Tokens of a batch whose sparse-attention picks are made at once (scores, lists, gathered caches).
-const QSA_CHUNK: usize = 16;
+const QSA_CHUNK: usize = SPLIT_MAX_BATCH; // (the split attention's partial results hold this many tokens)
 
 /// A session's sparse-attention buffers (Qwen4, see GpuModel::qsa_attention): per attention layer every
 /// position's raw indexer key and every finished block's pooled one (a block's row over its kpool positions' rows,
