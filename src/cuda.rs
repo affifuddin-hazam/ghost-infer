@@ -5660,6 +5660,7 @@ api! {
     cuMemHostGetDevicePointer_v2: fn(*mut u64, *mut c_void, u32) -> CuResult;
     cuMemFreeHost: fn(*mut c_void) -> CuResult;
     cuMemcpyHtoDAsync_v2: fn(u64, *const c_void, usize, Ptr) -> CuResult;
+    cuMemcpyDtoDAsync_v2: fn(u64, u64, usize, Ptr) -> CuResult;
     cuMemcpyDtoHAsync_v2: fn(*mut c_void, u64, usize, Ptr) -> CuResult;
     cuEventCreate: fn(*mut Ptr, u32) -> CuResult;
     cuEventRecord: fn(Ptr, Ptr) -> CuResult;
@@ -6489,6 +6490,12 @@ impl Kernels {
     }
 
     /// Copies `data` to device address `dst`: in this stream's order (private), or synchronously.
+    /// `bytes` from `src` to `dst` on the device, in stream order.
+    fn d2d(&self, dst: u64, src: u64, bytes: usize) -> Result<(), String> {
+        let a = api()?;
+        a.check(unsafe { (a.f.cuMemcpyDtoDAsync_v2)(dst, src, bytes, self.stream) }, "copy on the GPU")
+    }
+
     fn h2d<T: Copy>(&self, dst: u64, data: &[T]) -> Result<(), String> {
         let a = api()?;
         let bytes = std::mem::size_of_val(data);
@@ -9647,6 +9654,16 @@ impl GpuModel {
         let per_token = self.cfg.is_moe() && tokens.len() > 1 && tokens.len() < MOE_GPU_MIN_BATCH;
         // room for the whole prompt at once (or less room, for a conversation much shorter than the last)
         self.fit_session(s, (s.pos + tokens.len()).min(s.ctx), true)?;
+        if !per_token && tokens.len() > max_batch(&self.cfg) && self.layers_ok() {
+            PROGRESS.start(tokens.len());
+            let r = self.prefill_layers(tokens, s);
+            PROGRESS.total.store(0, Ordering::Relaxed);
+            match r {
+                Ok(true) => return Ok(()),
+                Ok(false) => {} // no memory for it: batch after batch
+                Err(e) => return Err(e),
+            }
+        }
         let chunks: Vec<&[u32]> = if per_token { tokens.chunks(1).collect() } else { tokens.chunks(max_batch(&self.cfg)).collect() };
         PROGRESS.start(tokens.len());
         let mut result = Ok(());
@@ -9661,6 +9678,200 @@ impl GpuModel {
             PROGRESS.done.store(done, Ordering::Relaxed);
         }
         PROGRESS.total.store(0, Ordering::Relaxed);
+        result
+    }
+
+    /// An embedding left in the file: the tokens' rows into s.x (before the pass's kernels); else nothing.
+    fn host_embed(&self, tokens: &[u32], s: &GpuSession) -> Result<(), String> {
+        if let Embd::Host { map, offset, bytes, ty, rows, cols } = &self.embd {
+            if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= *rows) {
+                return Err(format!("token id {bad} out of range"));
+            }
+            let m = crate::quant::Matrix { data: &map[*offset..*offset + *bytes], ty: *ty, rows: *rows, cols: *cols };
+            let mut xs = vec![0f32; tokens.len() * cols];
+            for (&t, row) in tokens.iter().zip(xs.chunks_exact_mut(*cols)) {
+                m.row_f32(t as usize, row);
+            }
+            // a Hadamard-rotated table: the rows back to the model's basis
+            if let Some(h) = self.hadamard.as_ref().filter(|h| h.embd_inverse) {
+                h.inverse(&mut xs, *cols);
+            }
+            self.k.h2d(s.x.ptr, &xs)?; // ordered before the pass's kernels
+        }
+        Ok(())
+    }
+
+    /// A prompt can go a layer at a time (prefill_layers): Qwen4 (hyper-connections, every feed-forward a mixture
+    /// of experts on the prompt-batch path, token ids in). GHOST_INFER_NO_LAYER_PROMPT=1: never.
+    fn layers_ok(&self) -> bool {
+        static OFF: OnceLock<bool> = OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("GHOST_INFER_NO_LAYER_PROMPT").is_some()) {
+            return false;
+        }
+        self.cfg.hc.is_some()
+            && matches!(self.embd, Embd::Gpu(_) | Embd::Host { .. })
+            && self.layers.iter().all(|l| matches!(l.ffn, GpuFfn::Moe { .. }) && l.hc.is_some())
+            && self.moe.is_some()
+    }
+
+    /// A long prompt a layer at a time: the prompt in batches of max_batch tokens (chunks), each layer run over every
+    /// chunk in turn before the next layer, so the layer's uncached experts are read from RAM or disk once for the
+    /// whole prompt instead of once per batch. Between layers each chunk keeps its streams; within a layer its
+    /// feed-forward input (and the mixer's kept input and inject weights) wait for the experts, which then run
+    /// over all chunks' tokens at once. Every token gets the arithmetic of the batch-after-batch pass. The rows'
+    /// memory (about 56 KB a token) is lent by the expert cache meanwhile, up to GHOST_INFER_LAYER_PROMPT_MB
+    /// (768) at a time: a longer prompt goes in several such spans. Ok(false): no memory for even two chunks.
+    fn prefill_layers(&self, tokens: &[u32], s: &mut GpuSession) -> Result<bool, String> {
+        let (c, a) = (&self.cfg, api()?);
+        let h = c.hc.ok_or("no hyper-connections")?;
+        let mb = max_batch(c);
+        let dim = c.dim;
+        let wide = h.count * dim;
+        let per_tok = 4 * (wide + 3 * dim + h.count);
+        let budget = std::env::var("GHOST_INFER_LAYER_PROMPT_MB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(768) << 20;
+        let span = (budget / per_tok / mb * mb).min(tokens.len());
+        if span < 2 * mb.min(tokens.len()) && span < tokens.len() {
+            return Ok(false);
+        }
+        self.expert_cache_ready()?;
+        let moe = self.moe.as_ref().unwrap();
+        // the rows' memory from the expert cache's last blocks (given back at the end)
+        a.check(unsafe { (a.f.cuCtxSynchronize)() }, "synchronize")?;
+        let sized = fixed_expert_cache().is_none();
+        if sized {
+            let short = (span * per_tok + reserve()).saturating_sub(free_memory()?);
+            if short > 0 {
+                if let Some(cache) = self.cache.borrow_mut().as_mut() {
+                    cache.free_blocks(moe, short);
+                }
+            }
+        }
+        let bufs = (|| -> Result<[DeviceBuf; 5], String> {
+            Ok([DeviceBuf::alloc(4 * span * wide)?, DeviceBuf::alloc(4 * span * dim)?, DeviceBuf::alloc(4 * span * dim)?, DeviceBuf::alloc(4 * span * dim)?, DeviceBuf::alloc(4 * span * h.count)?])
+        })();
+        let r = match bufs {
+            Ok(b) => {
+                if moe_stats_on() {
+                    eprintln!("[prompt a layer at a time: {} tokens, {span} at once]", tokens.len());
+                }
+                let r = self.prefill_layers_with(tokens, s, &b, span).map(|_| true);
+                a.check(unsafe { (a.f.cuCtxSynchronize)() }, "synchronize")?;
+                drop(b); // (their memory back to the cache below)
+                r
+            }
+            Err(e) => {
+                if moe_stats_on() {
+                    eprintln!("[prompt a layer at a time: no room ({e}), batch after batch]");
+                }
+                Ok(false)
+            }
+        };
+        if sized {
+            a.check(unsafe { (a.f.cuCtxSynchronize)() }, "synchronize")?;
+            if let Some(cache) = self.cache.borrow_mut().as_mut() {
+                cache.add_blocks(free_memory()?.saturating_sub(reserve()));
+            }
+        }
+        r
+    }
+
+    fn prefill_layers_with(&self, tokens: &[u32], s: &mut GpuSession, [xhc_all, x_all, xb_all, keep_all, inj_all]: &[DeviceBuf; 5], span: usize) -> Result<(), String> {
+        let (c, k) = (&self.cfg, &self.k);
+        let h = c.hc.unwrap();
+        let (mb, dim) = (max_batch(c), c.dim);
+        let wide = h.count * dim;
+        let moe = self.moe.as_ref().unwrap();
+        s.exact.set(false);
+        s.xq_ready.set(false);
+        let mut done = 0;
+        let spans: Vec<&[u32]> = tokens.chunks(span).collect();
+        let result = (|| -> Result<(), String> {
+            for (si, part) in spans.iter().enumerate() {
+                let last_span = si + 1 == spans.len();
+                let base = s.pos;
+                if base + part.len() > s.ctx {
+                    return Err(format!("context full ({} tokens)", s.ctx));
+                }
+                if base + part.len() > s.cap {
+                    self.fit_session(s, base + part.len(), false)?;
+                }
+                let chunks: Vec<(usize, &[u32])> = part.chunks(mb).enumerate().map(|(i, t)| (i * mb, t)).collect();
+                // a chunk's place: its positions, its streams
+                let enter = |s: &mut GpuSession, off: usize| {
+                    s.pos = base + off;
+                    s.hcb.as_ref().unwrap().xhc_at.set(xhc_all.ptr + (4 * off * wide) as u64);
+                };
+                for (l, layer) in self.layers.iter().enumerate() {
+                    for &(off, t) in &chunks {
+                        let n = t.len();
+                        enter(s, off);
+                        let ple_layer = layer.ple.is_some() && self.ple_table.is_some();
+                        if l == 0 || ple_layer {
+                            let ids: Vec<i32> = t.iter().map(|&x| x as i32).collect();
+                            k.h2d(s.tokens.ptr, &ids)?;
+                        }
+                        if ple_layer {
+                            // its rows from the tokens before (the PLE state, as the chunk before left it)
+                            self.ple_gather(t, s)?;
+                        }
+                        if l == 0 {
+                            self.host_embed(t, s)?;
+                            self.embed(n, s)?;
+                        }
+                        // the block's output is in the streams already: no combine (hc_before_attn, output)
+                        s.hc_combined.set(l > 0);
+                        self.layer_attn(l, layer, n, s, 0, false)?;
+                        self.timed(6, || self.hc_before_ffn(layer, n, s))?;
+                        s.xq_ready.set(false);
+                        let hb = s.hcb.as_ref().unwrap();
+                        let (b, d4) = ((4 * off * dim) as u64, 4 * n * dim);
+                        k.d2d(x_all.ptr + b, s.x.ptr, d4)?;
+                        k.d2d(keep_all.ptr + b, hb.keep.ptr, d4)?;
+                        k.d2d(inj_all.ptr + (4 * off * h.count) as u64, hb.inj.ptr, 4 * n * h.count)?;
+                    }
+                    // the experts over every chunk at once
+                    let total = part.len();
+                    PROGRESS.base.store(done, Ordering::Relaxed);
+                    self.timed(6, || {
+                        self.expert_cache_ready()?;
+                        let mut cache_ref = self.cache.borrow_mut();
+                        let cache = cache_ref.as_mut().unwrap();
+                        self.moe_ffn_batch(l, layer, total, s, cache, moe, x_all.ptr, xb_all.ptr)
+                    })?;
+                    for &(off, t) in &chunks {
+                        let n = t.len();
+                        enter(s, off);
+                        let hb = s.hcb.as_ref().unwrap();
+                        let (b, d4) = ((4 * off * dim) as u64, 4 * n * dim);
+                        k.d2d(s.x.ptr, x_all.ptr + b, d4)?;
+                        k.d2d(s.xb.ptr, xb_all.ptr + b, d4)?;
+                        k.d2d(hb.keep.ptr, keep_all.ptr + b, d4)?;
+                        k.d2d(hb.inj.ptr, inj_all.ptr + (4 * off * h.count) as u64, 4 * n * h.count)?;
+                        self.timed(6, || self.moe_shared(layer, n, s))?;
+                        self.hc_combine(&h, n, s)?;
+                    }
+                }
+                // the head on the prompt's last token
+                let &(off, t) = chunks.last().unwrap();
+                enter(s, off);
+                s.hc_combined.set(true);
+                if last_span {
+                    self.output(t.len(), s, Out::Last)?;
+                    k.d2h(&mut s.logits, s.logits_dev.ptr)?;
+                }
+                s.pos = base + part.len();
+                done += part.len();
+                PROGRESS.done.store(done, Ordering::Relaxed);
+                if let Some(cache) = self.cache.borrow_mut().as_mut() {
+                    cache.tick(part.len());
+                }
+            }
+            Ok(())
+        })();
+        s.hc_combined.set(false);
+        if let Some(hb) = s.hcb.as_ref() {
+            hb.xhc_at.set(0);
+        }
         result
     }
 
@@ -9778,21 +9989,7 @@ impl GpuModel {
                 moe_stat(MS_NGRAM, t.elapsed().as_nanos() as u64);
             }
         }
-        if let Embd::Host { map, offset, bytes, ty, rows, cols } = &self.embd {
-            if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= *rows) {
-                return Err(format!("token id {bad} out of range"));
-            }
-            let m = crate::quant::Matrix { data: &map[*offset..*offset + *bytes], ty: *ty, rows: *rows, cols: *cols };
-            let mut xs = vec![0f32; n * cols];
-            for (&t, row) in tokens.iter().zip(xs.chunks_exact_mut(*cols)) {
-                m.row_f32(t as usize, row);
-            }
-            // a Hadamard-rotated table: the rows back to the model's basis
-            if let Some(h) = self.hadamard.as_ref().filter(|h| h.embd_inverse) {
-                h.inverse(&mut xs, *cols);
-            }
-            self.k.h2d(s.x.ptr, &xs)?; // ordered before the pass's kernels
-        }
+        self.host_embed(tokens, s)?;
         // checking a draft: every token as a one-token step would compute it
         s.exact.set(matches!(want, Out::Argmax | Out::All));
         // one-token steps replay a CUDA graph captured on the session's first one (GHOST_INFER_NO_GRAPH=1:
@@ -9928,7 +10125,7 @@ impl GpuModel {
         let mut cache_ref = self.cache.borrow_mut();
         let cache = cache_ref.as_mut().unwrap();
         if n >= MOE_GPU_MIN_BATCH && cache.batch_ok && row0 == 0 {
-            return self.moe_ffn_batch(l, layer, n, s, cache, moe);
+            return self.moe_ffn_batch(l, layer, n, s, cache, moe, s.x.ptr, s.xb.ptr);
         }
         let on_gpu = n == 1 && cache.cacheable[l] && cache.slots() > 0;
         if !per_row && !pre_done {
@@ -10152,7 +10349,10 @@ impl GpuModel {
     /// host, then per expert: its tokens gathered, [gate | up] (converted to Q8) and down applied in
     /// batched matmuls, and the weighted results added back to their tokens. Experts not in the cache
     /// are staged through pinned memory, overlapping the previous expert's maths.
-    fn moe_ffn_batch(&self, l: usize, layer: &GpuLayer, n: usize, s: &GpuSession, cache: &mut ExpertCache, moe: &CpuMoe) -> Result<(), String> {
+    /// `x`, `xb`: the rows (s.x and s.xb, or a layer-at-a-time prompt's, which may hold more than a batch: each
+    /// expert's tokens then go max_batch at a time, its weights staged once).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_ffn_batch(&self, l: usize, layer: &GpuLayer, n: usize, s: &GpuSession, cache: &mut ExpertCache, moe: &CpuMoe, x: u64, xb: u64) -> Result<(), String> {
         let (c, k, a) = (&self.cfg, &self.k, api()?);
         let (dim, ne, top, ffn) = (c.dim, c.n_experts, c.n_experts_used, c.expert_ffn_dim);
         // a batch uses nearly every expert of every layer: the prefetch thread reads the next layer's uncached
@@ -10169,8 +10369,8 @@ impl GpuModel {
         if waited.as_millis() >= 20 {
             PROGRESS.waited_on_disk(waited.as_millis() as u64);
         }
-        k.launch(k.rmsnorm, (n as u32, 1), 256, 0, &[Arg::P(s.x.ptr), Arg::P(layer.ffn_norm.ptr), Arg::P(s.xb.ptr), Arg::I(dim as i32), Arg::F(self.block_eps())])?;
-        k.launch(k.router_logits, (n as u32, 1), 256, (dim * 4) as u32, &[Arg::P(s.xb.ptr), Arg::P(cache.routers[l].ptr), Arg::P(s.gu.ptr), Arg::I(dim as i32), Arg::I(ne as i32)])?;
+        k.launch(k.rmsnorm, (n as u32, 1), 256, 0, &[Arg::P(x), Arg::P(layer.ffn_norm.ptr), Arg::P(xb), Arg::I(dim as i32), Arg::F(self.block_eps())])?;
+        k.launch(k.router_logits, (n as u32, 1), 256, (dim * 4) as u32, &[Arg::P(xb), Arg::P(cache.routers[l].ptr), Arg::P(s.gu.ptr), Arg::I(dim as i32), Arg::I(ne as i32)])?;
         let mut guard = s.moe.borrow_mut();
         let h = &mut *guard;
         h.xb.resize(n * ne, 0.0); // the logits
@@ -10201,13 +10401,16 @@ impl GpuModel {
         for list in &lists {
             tab.extend(list.iter().flat_map(|(_, w)| w.to_le_bytes()));
         }
+        if tab.len() > cache.idx.bytes {
+            cache.idx = DeviceBuf::alloc(tab.len())?;
+        }
         cache.idx.write(&tab)?;
 
         let [g, _, d] = moe.tensors[l];
         let fmt = iq2_fmt(&moe.tensors[l]);
         let gate_blocks = g.rows * g.cols / 32;
+        let piece = max_batch(c);
         for (e, list) in lists.iter().enumerate().filter(|(_, list)| !list.is_empty()) {
-            let m = list.len();
             let (ptrs, staged) = match cache.slot_of[l][e] {
                 slot if slot >= 0 => (cache.ptrs(slot as usize, l), None),
                 _ => {
@@ -10215,6 +10418,8 @@ impl GpuModel {
                     (p, Some(i))
                 }
             };
+            for p0 in (0..list.len()).step_by(piece) {
+            let m = (list.len() - p0).min(piece);
             // gate and up to Q8, one after the other: a single [gate | up] matrix of 2 * ffn rows
             for (j, &p) in ptrs[..2].iter().enumerate() {
                 let (q, dq) = (cache.conv_q.ptr + (j * gate_blocks * 32) as u64, cache.conv_d.ptr + (j * gate_blocks * 4) as u64);
@@ -10223,9 +10428,9 @@ impl GpuModel {
                     None => k.launch(if g.ty == GgmlType::Q2K { k.q2k_to_q8 } else { k.q3k_to_q8 }, (gate_blocks.div_ceil(8) as u32, 1), 256, 0, &[Arg::P(p), Arg::P(q), Arg::P(dq), Arg::I(gate_blocks as i32)])?,
                 }
             }
-            let idx = cache.idx.ptr + (offs[e] * 4) as u64;
-            let wts = cache.idx.ptr + ((w_base + offs[e]) * 4) as u64;
-            k.launch(k.moe_gather, (m as u32, 1), 256, 0, &[Arg::P(s.xb.ptr), Arg::P(idx), Arg::P(s.att.ptr), Arg::I(dim as i32)])?;
+            let idx = cache.idx.ptr + ((offs[e] + p0) * 4) as u64;
+            let wts = cache.idx.ptr + ((w_base + offs[e] + p0) * 4) as u64;
+            k.launch(k.moe_gather, (m as u32, 1), 256, 0, &[Arg::P(xb), Arg::P(idx), Arg::P(s.att.ptr), Arg::I(dim as i32)])?;
             let gate_up = GpuMatrix::view(Fmt::Q8, cache.conv_q.ptr, Some(cache.conv_d.ptr), 2 * ffn, dim);
             self.matmul(&[(&gate_up, 0)], s.att.ptr, s.gu.ptr, 2 * ffn, m, false, s)?;
             k.launch(k.silu_mul, ((m * ffn).div_ceil(256) as u32, 1), 256, 0, &[Arg::P(s.gu.ptr), Arg::P(s.h.ptr), Arg::I(ffn as i32), Arg::I(m as i32)])?;
@@ -10244,7 +10449,8 @@ impl GpuModel {
                 other => return Err(format!("GPU experts: {} down projections are not supported yet", other.name())),
             };
             self.matmul(&[(&down, 0)], s.h.ptr, s.qkv.ptr, dim, m, false, s)?;
-            k.launch(k.moe_scatter, (m as u32, 1), 256, 0, &[Arg::P(s.x.ptr), Arg::P(s.qkv.ptr), Arg::P(idx), Arg::P(wts), Arg::I(dim as i32)])?;
+            k.launch(k.moe_scatter, (m as u32, 1), 256, 0, &[Arg::P(x), Arg::P(s.qkv.ptr), Arg::P(idx), Arg::P(wts), Arg::I(dim as i32)])?;
+            }
             if let Some(i) = staged {
                 cache.release(i, k.stream)?;
             }
@@ -10294,7 +10500,7 @@ impl GpuModel {
         k.h2d(s.tokens.ptr, &[9419i32])?;
         k.h2d(s.pos_dev.ptr, &[0i32])?;
         self.embed(1, s)?;
-        k.launch(k.hc_init, (self.cfg.dim.div_ceil(256) as u32, 1), 256, 0, &[Arg::P(hb.xhc.ptr), Arg::P(s.x.ptr), Arg::I(self.cfg.dim as i32), Arg::I(h.count as i32)])?;
+        k.launch(k.hc_init, (self.cfg.dim.div_ceil(256) as u32, 1), 256, 0, &[Arg::P(hb.xhc()), Arg::P(s.x.ptr), Arg::I(self.cfg.dim as i32), Arg::I(h.count as i32)])?;
         let time = |name: &str, f: &dyn Fn() -> Result<(), String>| -> Result<f64, String> {
             f()?; // warm
             let reps = 200;
@@ -10317,13 +10523,13 @@ impl GpuModel {
         let mix = ld.hc.as_ref().unwrap();
         let ss = &*s;
         eprintln!("one token, GPU time per call:");
-        let m = time("hc mixer (before a block)", &|| self.hc_mix(&mix[0], &h, hb.xhc.ptr, 1, ss.x.ptr, false, ss))?;
-        time("hc mixer with its combine", &|| self.hc_mix(&mix[0], &h, hb.xhc.ptr, 1, ss.x.ptr, true, ss))?;
+        let m = time("hc mixer (before a block)", &|| self.hc_mix(&mix[0], &h, hb.xhc(), 1, ss.x.ptr, false, ss))?;
+        time("hc mixer with its combine", &|| self.hc_mix(&mix[0], &h, hb.xhc(), 1, ss.x.ptr, true, ss))?;
         eprintln!("  (fused path taken: {})", self.hc_fused_ok(&mix[0], 1, ss));
         {
             let (kk, c, mx) = (&self.k, &self.cfg, &mix[0]);
             let dim = c.dim;
-            time("  hc_cnq", &|| kk.launch(kk.hc_cnq, (h.count as u32, 1), 512, 0, &[Arg::P(hb.xhc.ptr), Arg::P(ss.x.ptr), Arg::P(hb.keep.ptr), Arg::P(hb.inj.ptr), Arg::I(1), Arg::P(mx.norm.ptr), Arg::P(hb.xn.ptr), Arg::P(ss.xq.ptr), Arg::P(ss.xd.ptr), Arg::P(ss.xsum.ptr), Arg::I(dim as i32), Arg::I(h.count as i32), Arg::F(c.norm_eps)]))?;
+            time("  hc_cnq", &|| kk.launch(kk.hc_cnq, (h.count as u32, 1), 512, 0, &[Arg::P(hb.xhc()), Arg::P(ss.x.ptr), Arg::P(hb.keep.ptr), Arg::P(hb.inj.ptr), Arg::I(1), Arg::P(mx.norm.ptr), Arg::P(hb.xn.ptr), Arg::P(ss.xq.ptr), Arg::P(ss.xd.ptr), Arg::P(ss.xsum.ptr), Arg::I(dim as i32), Arg::I(h.count as i32), Arg::F(c.norm_eps)]))?;
             time("  down dp4a", &|| self.matmul_dp4a(&[(&mx.down, 0)], hb.li.ptr, mx.down.rows, 1, false, ss))?;
             let wd = mx.up.d.as_ref().unwrap().ptr;
             time("  hc_up_out", &|| kk.launch(kk.hc_up_out, (dim.div_ceil(32) as u32, 1), 1024, (4 * (h.low_rank + 32)) as u32, &[Arg::P(mx.up.q.ptr), Arg::P(wd), Arg::P(hb.li.ptr), Arg::I(mx.down.rows as i32), Arg::I(h.low_rank as i32), Arg::P(hb.xn.ptr), Arg::P(ss.x.ptr), Arg::P(hb.keep.ptr), Arg::P(hb.inj.ptr), Arg::I(1), Arg::I(dim as i32), Arg::I(h.count as i32), Arg::P(ss.xb.ptr), Arg::P(ss.xq.ptr), Arg::P(ss.xd.ptr), Arg::P(ss.xsum.ptr)]))?;
@@ -10332,7 +10538,7 @@ impl GpuModel {
         {
             let (kk, c, mx) = (&self.k, &self.cfg, &mix[0]);
             let (dim, lr) = (c.dim, h.low_rank);
-            time("  hc_norm", &|| kk.launch(kk.hc_norm, (h.count as u32, 1), 256, 0, &[Arg::P(hb.xhc.ptr), Arg::P(mx.norm.ptr), Arg::P(hb.xn.ptr), Arg::I(dim as i32), Arg::I(h.count as i32), Arg::F(c.norm_eps)]))?;
+            time("  hc_norm", &|| kk.launch(kk.hc_norm, (h.count as u32, 1), 256, 0, &[Arg::P(hb.xhc()), Arg::P(mx.norm.ptr), Arg::P(hb.xn.ptr), Arg::I(dim as i32), Arg::I(h.count as i32), Arg::F(c.norm_eps)]))?;
             time(&format!("  down matmul {}x{} {:?}", mx.down.rows, mx.down.cols, mx.down.fmt as i32), &|| self.matmul_one(&mx.down, hb.xn.ptr, hb.li.ptr, 1, false, ss))?;
             time("  hc_lo", &|| kk.launch(kk.hc_lo, (1, 1), 256, 0, &[Arg::P(hb.li.ptr), Arg::I(mx.down.rows as i32), Arg::P(hb.lo.ptr), Arg::P(hb.inj.ptr), Arg::I(lr as i32), Arg::I(h.count as i32), Arg::I(1)]))?;
             time(&format!("  up matmul {}x{}", mx.up.rows, mx.up.cols), &|| self.matmul_one(&mx.up, hb.lo.ptr, hb.gate.ptr, 1, false, ss))?;
@@ -10461,7 +10667,7 @@ impl GpuModel {
     fn hc_combine(&self, h: &crate::qwen4::Hc, n: usize, s: &GpuSession) -> Result<(), String> {
         let (k, dim) = (&self.k, self.cfg.dim);
         let hb = s.hcb.as_ref().ok_or("no hyper-connection buffers")?;
-        k.launch(k.hc_combine, (dim.div_ceil(256) as u32, n as u32), 256, 0, &[Arg::P(hb.xhc.ptr), Arg::P(s.x.ptr), Arg::P(hb.keep.ptr), Arg::P(hb.inj.ptr), Arg::I(dim as i32), Arg::I(h.count as i32)])
+        k.launch(k.hc_combine, (dim.div_ceil(256) as u32, n as u32), 256, 0, &[Arg::P(hb.xhc()), Arg::P(s.x.ptr), Arg::P(hb.keep.ptr), Arg::P(hb.inj.ptr), Arg::I(dim as i32), Arg::I(h.count as i32)])
     }
 
     /// Qwen4, before a layer's attention: the streams start from the embedding (layer 0) or take the last
@@ -10471,9 +10677,9 @@ impl GpuModel {
         let (k, dim) = (&self.k, self.cfg.dim);
         let hb = s.hcb.as_ref().ok_or("no hyper-connection buffers")?;
         // the last block's output goes into the streams with the mixer (combine), unless the n-gram layer comes between
-        let mut combine = l > 0;
+        let mut combine = l > 0 && !s.hc_combined.get();
         if l == 0 {
-            k.launch(k.hc_init, (dim.div_ceil(256) as u32, n as u32), 256, 0, &[Arg::P(hb.xhc.ptr), Arg::P(s.x.ptr), Arg::I(dim as i32), Arg::I(h.count as i32)])?;
+            k.launch(k.hc_init, (dim.div_ceil(256) as u32, n as u32), 256, 0, &[Arg::P(hb.xhc()), Arg::P(s.x.ptr), Arg::I(dim as i32), Arg::I(h.count as i32)])?;
         }
         if let (Some(pl), Some(table)) = (&layer.ple, &self.ple_table) {
             if combine {
@@ -10482,14 +10688,14 @@ impl GpuModel {
             }
             self.timed(9, || self.ple_apply(pl, table, &h, n, s))?;
         }
-        self.timed(8, || self.hc_mix(&mix[0], &h, hb.xhc.ptr, n, s.x.ptr, combine, s))
+        self.timed(8, || self.hc_mix(&mix[0], &h, hb.xhc(), n, s.x.ptr, combine, s))
     }
 
     /// Qwen4, before a layer's feed-forward: the attention's output into the streams, then the mixer.
     fn hc_before_ffn(&self, layer: &GpuLayer, n: usize, s: &GpuSession) -> Result<(), String> {
         let (Some(h), Some(mix)) = (self.cfg.hc, &layer.hc) else { return Ok(()) };
         let hb = s.hcb.as_ref().ok_or("no hyper-connection buffers")?;
-        self.timed(8, || self.hc_mix(&mix[1], &h, hb.xhc.ptr, n, s.x.ptr, true, s))
+        self.timed(8, || self.hc_mix(&mix[1], &h, hb.xhc(), n, s.x.ptr, true, s))
     }
 
     /// The PLE layer on the GPU: the batch's gathered rows (put in hcb.emb_host by ple_gather) copied over,
@@ -10502,9 +10708,9 @@ impl GpuModel {
         a.check(unsafe { (a.f.cuMemcpyHtoDAsync_v2)(hb.emb.ptr, hb.emb_host.ptr as *const c_void, 4 * n * width, k.stream) }, "n-gram rows to the GPU")?;
         self.matmul_one(&pl.key, hb.emb.ptr, hb.key.ptr, n, false, s)?;
         self.matmul_one(&pl.value, hb.emb.ptr, hb.value.ptr, n, false, s)?;
-        k.launch(k.ple_gate, ((n * h.count) as u32, 1), 256, 0, &[Arg::P(hb.key.ptr), Arg::P(hb.xhc.ptr), Arg::P(hb.value.ptr), Arg::P(pl.norm_key.ptr), Arg::P(pl.norm_query.ptr), Arg::P(pl.norm_conv.ptr), Arg::P(hb.gated.ptr), Arg::P(hb.normed.ptr), Arg::I(dim as i32), Arg::I(h.count as i32), Arg::F(c.norm_eps)])?;
+        k.launch(k.ple_gate, ((n * h.count) as u32, 1), 256, 0, &[Arg::P(hb.key.ptr), Arg::P(hb.xhc()), Arg::P(hb.value.ptr), Arg::P(pl.norm_key.ptr), Arg::P(pl.norm_query.ptr), Arg::P(pl.norm_conv.ptr), Arg::P(hb.gated.ptr), Arg::P(hb.normed.ptr), Arg::I(dim as i32), Arg::I(h.count as i32), Arg::F(c.norm_eps)])?;
         let state = s.ple_state(c);
-        k.launch(k.ple_conv, (wide.div_ceil(256) as u32, n as u32), 256, 0, &[Arg::P(hb.xhc.ptr), Arg::P(hb.gated.ptr), Arg::P(hb.normed.ptr), Arg::P(state), Arg::P(pl.conv.ptr), Arg::I(wide as i32), Arg::I(p.kernel as i32), Arg::I(p.ngram as i32), Arg::I(hist as i32)])?;
+        k.launch(k.ple_conv, (wide.div_ceil(256) as u32, n as u32), 256, 0, &[Arg::P(hb.xhc()), Arg::P(hb.gated.ptr), Arg::P(hb.normed.ptr), Arg::P(state), Arg::P(pl.conv.ptr), Arg::I(wide as i32), Arg::I(p.kernel as i32), Arg::I(p.ngram as i32), Arg::I(hist as i32)])?;
         k.launch(k.ple_hist, (wide.div_ceil(256) as u32, hist as u32), 256, 0, &[Arg::P(hb.normed.ptr), Arg::P(state), Arg::P(hb.tmp.ptr), Arg::I(n as i32), Arg::I(wide as i32), Arg::I(hist as i32)])?;
         let count = hist * wide;
         k.launch(k.ple_keep, (count.div_ceil(256) as u32, 1), 256, 0, &[Arg::P(hb.tmp.ptr), Arg::P(state), Arg::I(count as i32), Arg::P(s.tokens.ptr), Arg::I(n as i32), Arg::I((p.ngram - 1) as i32)])
@@ -11227,8 +11433,10 @@ impl GpuModel {
                 match (&self.hc_head, c.hc, &s.hcb) {
                     // Qwen4: the last layer's output into the streams, then the head's mixer is the output norm
                     (Some(head), Some(h), Some(hb)) => {
-                        self.hc_combine(&h, n, s)?;
-                        self.hc_mix(head, &h, hb.xhc.at((n - rows) * h.count * dim * 4), rows, s.xb.ptr, false, s)?;
+                        if !s.hc_combined.get() {
+                            self.hc_combine(&h, n, s)?;
+                        }
+                        self.hc_mix(head, &h, hb.xhc() + ((n - rows) * h.count * dim * 4) as u64, rows, s.xb.ptr, false, s)?;
                     }
                     _ => k.launch(k.rmsnorm, (rows as u32, 1), 256, 0, &[Arg::P(first), Arg::P(self.output_norm.ptr), Arg::P(s.xb.ptr), Arg::I(dim as i32), Arg::F(c.norm_eps)])?,
                 }
@@ -11273,6 +11481,8 @@ const HC_ROWS: usize = 256;
 /// Qwen4's per-session buffers: the streams, the mixers' scratch, and the PLE layer's.
 struct HcBufs {
     xhc: DeviceBuf,
+    /// the streams' address when not xhc's (0): a chunk's rows of a layer-at-a-time prompt (prefill_layers)
+    xhc_at: std::cell::Cell<u64>,
     keep: DeviceBuf,
     inj: DeviceBuf,
     xn: DeviceBuf,
@@ -11289,6 +11499,14 @@ struct HcBufs {
 }
 
 impl HcBufs {
+    /// Where the streams are.
+    fn xhc(&self) -> u64 {
+        match self.xhc_at.get() {
+            0 => self.xhc.ptr,
+            at => at,
+        }
+    }
+
     fn new(cfg: &Config, h: &crate::qwen4::Hc, n: usize) -> Result<HcBufs, String> {
         let wide = h.count * cfg.dim;
         let emb = cfg.ple.as_ref().map_or(1, |p| p.heads() * p.head_dim);
@@ -11297,6 +11515,7 @@ impl HcBufs {
         let m = n.min(HC_ROWS); // the mixers' scratch: hc_mix goes HC_ROWS tokens at a time
         Ok(HcBufs {
             xhc: f(n * wide)?,
+            xhc_at: Default::default(),
             keep: f(n * cfg.dim)?,
             inj: f(n * h.count)?,
             xn: f(m * wide)?,
@@ -11319,6 +11538,9 @@ pub struct GpuSession {
     /// Qwen4: the fused mixer left the next block's input in s.xq (and s.xb), so its pass-through norm is skipped;
     /// cleared by whatever reads it next
     xq_ready: std::cell::Cell<bool>,
+    /// Qwen4, a layer-at-a-time prompt (prefill_layers): each block's output is in the streams already (no combine
+    /// before the next mixer or the head)
+    hc_combined: std::cell::Cell<bool>,
     pub pos: usize,
     pub ctx: usize, // the most positions it may hold
     cap: usize,     // the positions its caches hold now (ctx, unless it grows: session_grows)
@@ -11587,6 +11809,7 @@ impl GpuSession {
             k_scale: LayerCache::new(ks_row, cfg.n_attn_layers(), cap)?,
             v_scale: LayerCache::new(vs_row, cfg.n_attn_layers(), cap)?,
             xq_ready: Default::default(),
+            hc_combined: Default::default(),
             hcb: match cfg.hc {
                 Some(h) => Some(HcBufs::new(cfg, &h, if one_row { 1 } else { max_batch(cfg) })?),
                 None => None,
