@@ -97,6 +97,8 @@ pub enum GgmlType {
     F32,
     F16,
     Q8_0,
+    /// 256-value super-blocks: 16 sub-blocks of 16 with a 4-bit scale and 4-bit min, 2-bit values
+    Q2K,
     /// 256-value super-blocks: 16 sub-blocks of 16 with 6-bit scale, 3-bit values
     Q3K,
     /// 256-value super-blocks: 8 sub-blocks of 32 with 6-bit scale and min, 4-bit values
@@ -143,6 +145,7 @@ impl GgmlType {
             0 => GgmlType::F32,
             1 => GgmlType::F16,
             8 => GgmlType::Q8_0,
+            10 => GgmlType::Q2K,
             11 => GgmlType::Q3K,
             12 => GgmlType::Q4K,
             13 => GgmlType::Q5K,
@@ -171,6 +174,7 @@ impl GgmlType {
             GgmlType::F32 => Some((1, 4)),
             GgmlType::F16 => Some((1, 2)),
             GgmlType::Q8_0 => Some((32, 34)),
+            GgmlType::Q2K => Some((256, 84)),
             GgmlType::Q3K => Some((256, 110)),
             GgmlType::Q4K => Some((256, 144)),
             GgmlType::Q5K => Some((256, 176)),
@@ -199,6 +203,7 @@ impl GgmlType {
             GgmlType::F32 => "F32".into(),
             GgmlType::F16 => "F16".into(),
             GgmlType::Q8_0 => "Q8_0".into(),
+            GgmlType::Q2K => "Q2_K".into(),
             GgmlType::Q3K => "Q3_K".into(),
             GgmlType::Q4K => "Q4_K".into(),
             GgmlType::Q5K => "Q5_K".into(),
@@ -224,7 +229,7 @@ impl GgmlType {
 
     /// K-quant formats (256-value super-blocks dotted against per-32 int8 activations).
     pub fn is_kquant(self) -> bool {
-        matches!(self, GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
+        matches!(self, GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K)
     }
 
     /// Formats with no fast dot product here: their rows are dequantised to f32 and dotted as floats.
@@ -244,7 +249,9 @@ pub struct TensorInfo {
     /// ggml order: dims[0] is the contiguous (row) dimension.
     pub dims: Vec<u64>,
     pub ty: GgmlType,
-    /// Absolute byte offset into the file.
+    /// which file of a split model holds it (0: the first, or the only one)
+    pub shard: usize,
+    /// Absolute byte offset into its file (its shard).
     pub offset: usize,
     pub n_bytes: usize,
 }
@@ -255,12 +262,20 @@ impl TensorInfo {
     }
 }
 
+/// One file of a model: a whole GGUF, or one part of a split one (name-0000k-of-0000n.gguf).
+pub struct Shard {
+    pub mmap: Mmap,
+    pub path: std::path::PathBuf,
+}
+
 pub struct Gguf {
     pub version: u32,
     pub metadata: BTreeMap<String, Value>,
     pub tensors: Vec<TensorInfo>,
-    pub mmap: Mmap,
-    /// where the file is (the GPU loader reads tensors straight from it)
+    /// the model's files, in order; a tensor's bytes are in shards[t.shard] (see `data`, `file_of`)
+    shards: Vec<Shard>,
+    /// the model's file (a split model's first part): its name, and where its LoRA and refusal direction sit.
+    /// Not where every tensor is: read them with `data` or from `file_of`.
     pub path: std::path::PathBuf,
 }
 
@@ -313,62 +328,124 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// One file's header, metadata and tensor table; offsets made absolute within that file.
+fn parse(mmap: &Mmap, path: &Path, shard: usize) -> Result<(u32, BTreeMap<String, Value>, Vec<TensorInfo>), String> {
+    let mut r = Reader { buf: mmap, pos: 0 };
+    if r.u32()? != MAGIC {
+        return Err(format!("{} is not a GGUF file", path.display()));
+    }
+    let version = r.u32()?;
+    if !(2..=3).contains(&version) {
+        return Err(format!("unsupported GGUF version {version}"));
+    }
+    let n_tensors = r.u64()? as usize;
+    let n_kv = r.u64()? as usize;
+
+    let mut metadata = BTreeMap::new();
+    for _ in 0..n_kv {
+        let key = r.string()?;
+        let ty = r.u32()?;
+        let value = r.value(ty)?;
+        metadata.insert(key, value);
+    }
+
+    let mut raw = Vec::with_capacity(n_tensors);
+    for _ in 0..n_tensors {
+        let name = r.string()?;
+        let n_dims = r.u32()? as usize;
+        let mut dims = Vec::with_capacity(n_dims);
+        for _ in 0..n_dims {
+            dims.push(r.u64()?);
+        }
+        let ty = GgmlType::from_id(r.u32()?);
+        let rel = r.u64()?;
+        raw.push((name, dims, ty, rel));
+    }
+
+    let alignment = metadata.get("general.alignment").and_then(Value::as_u64).unwrap_or(DEFAULT_ALIGNMENT);
+    let data_start = (r.pos as u64).div_ceil(alignment) * alignment;
+
+    let mut tensors = Vec::with_capacity(n_tensors);
+    for (name, dims, ty, rel) in raw {
+        let n: u64 = dims.iter().product();
+        let n_bytes = match ty.block() {
+            Some((per_block, bytes)) => (n as usize / per_block) * bytes,
+            None => 0, // unknown type: size unknown, only rejected if the model actually uses it
+        };
+        let offset = (data_start + rel) as usize;
+        if ty.block().is_some() && offset + n_bytes > mmap.len() {
+            return Err(format!("tensor {name} runs past the end of {}", path.display()));
+        }
+        tensors.push(TensorInfo { name, dims, ty, shard, offset, n_bytes });
+    }
+    Ok((version, metadata, tensors))
+}
+
+fn map(path: &Path) -> Result<Mmap, String> {
+    let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    // SAFETY: the model file is treated as read-only for the lifetime of the map.
+    unsafe { Mmap::map(&file) }.map_err(|e| format!("cannot map {}: {e}", path.display()))
+}
+
+/// A split model's part names: for ".../name-00001-of-00003.gguf", the paths of all three (None: not split).
+pub fn split_parts(path: &Path) -> Option<Vec<std::path::PathBuf>> {
+    let file = path.file_name()?.to_str()?;
+    let stem = file.strip_suffix(".gguf").or_else(|| file.strip_suffix(".GGUF"))?;
+    let (head, total) = stem.rsplit_once("-of-")?;
+    let (base, _index) = head.rsplit_once('-')?;
+    let (width, n) = (total.len(), total.parse::<usize>().ok()?);
+    if n < 2 || !total.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let dir = path.parent()?;
+    Some((1..=n).map(|k| dir.join(format!("{base}-{k:0width$}-of-{total}.gguf"))).collect())
+}
+
 impl Gguf {
+    /// Opens a model: one GGUF file, or a split one from any of its parts (all must sit together).
     pub fn open(path: &Path) -> Result<Gguf, String> {
-        let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        // SAFETY: the model file is treated as read-only for the lifetime of the map.
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("cannot map {}: {e}", path.display()))?;
-        let mut r = Reader { buf: &mmap, pos: 0 };
-
-        if r.u32()? != MAGIC {
-            return Err(format!("{} is not a GGUF file", path.display()));
-        }
-        let version = r.u32()?;
-        if !(2..=3).contains(&version) {
-            return Err(format!("unsupported GGUF version {version}"));
-        }
-        let n_tensors = r.u64()? as usize;
-        let n_kv = r.u64()? as usize;
-
-        let mut metadata = BTreeMap::new();
-        for _ in 0..n_kv {
-            let key = r.string()?;
-            let ty = r.u32()?;
-            let value = r.value(ty)?;
-            metadata.insert(key, value);
-        }
-
-        let mut raw = Vec::with_capacity(n_tensors);
-        for _ in 0..n_tensors {
-            let name = r.string()?;
-            let n_dims = r.u32()? as usize;
-            let mut dims = Vec::with_capacity(n_dims);
-            for _ in 0..n_dims {
-                dims.push(r.u64()?);
+        let first = split_parts(path).map(|p| p[0].clone()).unwrap_or_else(|| path.to_path_buf());
+        let mmap = map(&first)?;
+        let (version, metadata, mut tensors) = parse(&mmap, &first, 0)?;
+        let mut shards = vec![Shard { mmap, path: first.clone() }];
+        let count = metadata.get("split.count").and_then(Value::as_u64).unwrap_or(1) as usize;
+        if count > 1 {
+            let parts = split_parts(&first).filter(|p| p.len() == count).ok_or_else(|| format!("{} is part of a model split in {count} files, but its name does not say where the others are", first.display()))?;
+            for (k, part) in parts.iter().enumerate().skip(1) {
+                let m = map(part).map_err(|e| format!("{e} (part {} of {count} of this model)", k + 1))?;
+                let (_, meta, ts) = parse(&m, part, k)?;
+                if meta.get("split.no").and_then(Value::as_u64) != Some(k as u64) {
+                    return Err(format!("{} is not part {} of {}", part.display(), k + 1, first.display()));
+                }
+                tensors.extend(ts);
+                shards.push(Shard { mmap: m, path: part.clone() });
             }
-            let ty = GgmlType::from_id(r.u32()?);
-            let rel = r.u64()?;
-            raw.push((name, dims, ty, rel));
-        }
-
-        let alignment = metadata.get("general.alignment").and_then(Value::as_u64).unwrap_or(DEFAULT_ALIGNMENT);
-        let data_start = (r.pos as u64).div_ceil(alignment) * alignment;
-
-        let mut tensors = Vec::with_capacity(n_tensors);
-        for (name, dims, ty, rel) in raw {
-            let n: u64 = dims.iter().product();
-            let n_bytes = match ty.block() {
-                Some((per_block, bytes)) => (n as usize / per_block) * bytes,
-                None => 0, // unknown type: size unknown, only rejected if the model actually uses it
-            };
-            let offset = (data_start + rel) as usize;
-            if ty.block().is_some() && offset + n_bytes > mmap.len() {
-                return Err(format!("tensor {name} runs past the end of the file"));
+            let want = metadata.get("split.tensors.count").and_then(Value::as_u64).unwrap_or(tensors.len() as u64) as usize;
+            if tensors.len() != want {
+                return Err(format!("the {count} parts hold {} tensors, the first says {want}", tensors.len()));
             }
-            tensors.push(TensorInfo { name, dims, ty, offset, n_bytes });
         }
+        Ok(Gguf { version, metadata, tensors, shards, path: first })
+    }
 
-        Ok(Gguf { version, metadata, tensors, mmap, path: path.to_path_buf() })
+    /// A tensor's bytes, from whichever file holds it.
+    pub fn data(&self, t: &TensorInfo) -> &[u8] {
+        &self.shards[t.shard].mmap[t.offset..t.offset + t.n_bytes]
+    }
+
+    /// The file that holds a tensor (its `offset` is within it), for reading it without the map.
+    pub fn file_of(&self, t: &TensorInfo) -> &Path {
+        &self.shards[t.shard].path
+    }
+
+    /// The model's files with their maps, in order.
+    pub fn shards(&self) -> &[Shard] {
+        &self.shards
+    }
+
+    /// Bytes of all the model's files.
+    pub fn file_bytes(&self) -> usize {
+        self.shards.iter().map(|s| s.mmap.len()).sum()
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {

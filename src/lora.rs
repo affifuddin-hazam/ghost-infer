@@ -124,7 +124,7 @@ impl Adapter {
                 if ti.ty.block().is_none() {
                     return Err(format!("{}: {} uses {}, which cannot be read", path.display(), ti.name, ti.ty.name()));
                 }
-                let m = Matrix { data: &g.mmap[ti.offset..ti.offset + ti.n_bytes], ty: ti.ty, rows, cols };
+                let m = Matrix { data: g.data(ti), ty: ti.ty, rows, cols };
                 let mut out = vec![0f32; rows * cols];
                 for (i, row) in out.chunks_exact_mut(cols).enumerate() {
                     m.row_f32(i, row);
