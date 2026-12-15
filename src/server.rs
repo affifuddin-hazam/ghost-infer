@@ -76,6 +76,13 @@ const MODEL_WORK: usize = 64 << 20;
 /// memory free now with their least contexts: a quick check before trying, from the files' sizes.
 fn pair_fits(model: &Path, call: &Path, voice: &speech::Voice) -> bool {
     let Ok(free) = crate::cuda::gpu_free() else { return false };
+    // a mixture of experts bigger than the GPU fills what is left with its expert cache: the call model and the
+    // voice beside it would leave it none (every expert on the CPU, a few tokens a second). They load when a
+    // call starts instead.
+    if model != call && moe_outgrows_gpu(model, free) {
+        eprintln!("[calls: {} keeps the GPU for its experts: the call model and the voice load when a call starts]", model_id(model));
+        return false;
+    }
     let one = |p: &Path, ctx: usize| -> Option<usize> {
         let g = crate::gguf::Gguf::open(p).ok()?;
         let cfg = crate::model::Config::from_gguf(&g).ok()?;
@@ -92,6 +99,15 @@ fn pair_fits(model: &Path, call: &Path, voice: &speech::Voice) -> bool {
         eprintln!("[calls: {} needs about {} MB beside the voice, {} MB is free: one model at a time]", if call == model { model_id(model) } else { format!("{} with {}", model_id(model), model_id(call)) }, need >> 20, free >> 20);
     }
     fits
+}
+
+/// Whether `model` is a mixture of experts whose file (every part of a split one) is bigger than `free` GPU memory.
+fn moe_outgrows_gpu(model: &Path, free: usize) -> bool {
+    let Ok(g) = crate::gguf::Gguf::open(model) else { return false };
+    let Ok(cfg) = crate::model::Config::from_gguf(&g) else { return false };
+    let parts = crate::gguf::split_parts(model).unwrap_or_else(|| vec![model.to_path_buf()]);
+    let size: u64 = parts.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+    cfg.is_moe() && size as usize > free
 }
 
 /// How a reply is held in (0: not at all): penalties against repeating itself, as the Sampler has them
