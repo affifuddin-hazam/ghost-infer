@@ -16,6 +16,7 @@ mod paths;
 mod platform;
 mod pool;
 mod profile;
+mod qwen4;
 mod quant;
 mod sampler;
 mod server;
@@ -216,6 +217,10 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // GHOST_INFER_RAM_FLOOR=<GB> for every command (also those without options, such as top); --ram-floor wins
+    if let Some(gb) = std::env::var("GHOST_INFER_RAM_FLOOR").ok().and_then(|v| v.trim().parse::<f64>().ok()) {
+        cuda::set_ram_floor_mb((gb.max(0.0) * 1024.0) as u64, true);
+    }
     let rest = args.get(1..).unwrap_or(&[]);
     let result = match args.first().map(String::as_str) {
         Some("inspect") if rest.len() == 1 => inspect(&PathBuf::from(&rest[0])),
@@ -223,6 +228,14 @@ fn main() -> ExitCode {
         Some("dequant") if rest.len() == 3 || (rest.len() == 4 && rest[3] == "--unfold") => dequant(&PathBuf::from(&rest[0]), &rest[1], &rest[2], rest.len() == 4),
         Some("tokenize") if rest.len() == 2 => tokenize(&PathBuf::from(&rest[0]), &rest[1]),
         Some("ablate-find") if rest.len() == 2 => ablate_find(&PathBuf::from(&rest[0]), &PathBuf::from(&rest[1])),
+        Some("gpubench") if rest.len() == 1 => Gguf::open(&PathBuf::from(&rest[0])).and_then(|g| {
+            let m = cuda::GpuModel::load(&g, Config::from_gguf(&g)?)?;
+            let mut s = cuda::GpuSession::new(&m.cfg, 256)?;
+            m.gpu_bench(&mut s)
+        }),
+        Some("q2kcheck") if rest.len() == 2 => Gguf::open(&PathBuf::from(&rest[0])).and_then(|g| cuda::q2k_selftest(&g, &rest[1])),
+        // the same tokens read at once and one by one after a shorter prompt: their last logits must agree
+        Some("stepcheck") if rest.len() == 3 => rest[2].parse().map_err(|e| format!("steps: {e}")).and_then(|k| stepcheck(&PathBuf::from(&rest[0]), &rest[1], k)),
         Some("top") if rest.len() == 2 || (rest.len() == 3 && rest[2] == "--gpu") => top(&PathBuf::from(&rest[0]), &rest[1], rest.len() == 3),
         Some("bench") if !rest.is_empty() => parse_opts(rest).and_then(|o| bench(&o)),
         // a live view of a running engine's speed: ghost-infer monitor [host:port]
@@ -362,7 +375,7 @@ fn tts(args: &[String]) -> Result<(), String> {
 
 fn inspect(path: &PathBuf) -> Result<(), String> {
     let g = Gguf::open(path)?;
-    println!("GGUF v{}  {} metadata keys  {} tensors  {:.1} MB", g.version, g.metadata.len(), g.tensors.len(), g.mmap.len() as f64 / 1e6);
+    println!("GGUF v{}  {} metadata keys  {} tensors  {:.1} MB", g.version, g.metadata.len(), g.tensors.len(), g.file_bytes() as f64 / 1e6);
     println!("\n== metadata ==");
     for (k, v) in &g.metadata {
         println!("{k:<45} {v}");
@@ -404,7 +417,7 @@ fn dequant(path: &PathBuf, name: &str, row: &str, unfold: bool) -> Result<(), St
     if r >= rows || t.ty.block().is_none() {
         return Err(format!("{name}: row {r} of {rows} ({})", t.ty.name()));
     }
-    let m = quant::Matrix { data: &g.mmap[t.offset..t.offset + t.n_bytes], ty: t.ty, rows, cols };
+    let m = quant::Matrix { data: g.data(t), ty: t.ty, rows, cols };
     let mut out = vec![0f32; cols];
     m.row_f32(r, &mut out);
     if unfold {
@@ -426,6 +439,41 @@ fn dequant(path: &PathBuf, name: &str, row: &str, unfold: bool) -> Result<(), St
         text.push_str(&format!("{v:e}\n"));
     }
     print!("{text}");
+    Ok(())
+}
+
+/// Reads `text` whole, and again as its first tokens then the last `k` one at a time (CPU): the recurrent states
+/// and caches carried from step to step must give the same next-token log-probabilities as one batch.
+fn stepcheck(path: &PathBuf, text: &str, k: usize) -> Result<(), String> {
+    let g = Gguf::open(path)?;
+    let tok = Tokenizer::from_gguf(&g)?;
+    let ids = tok.encode(text);
+    if ids.len() <= k {
+        return Err(format!("{} tokens, need more than {k}", ids.len()));
+    }
+    let model = Model::load(&g)?;
+    let lsm = |v: &[f32]| {
+        let m = v.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+        let lse = v.iter().map(|x| ((x - m) as f64).exp()).sum::<f64>().ln() as f32 + m;
+        v.iter().map(|x| x - lse).collect::<Vec<f32>>()
+    };
+    let mut s = Session::new(&model.cfg, ids.len() + 4);
+    model.prefill(&ids, &mut s)?;
+    let whole = lsm(&s.logits);
+    let mut s = Session::new(&model.cfg, ids.len() + 4);
+    model.prefill(&ids[..ids.len() - k], &mut s)?;
+    for &t in &ids[ids.len() - k..] {
+        model.forward(t, &mut s, true)?;
+    }
+    let steps = lsm(&s.logits);
+    let mut top: Vec<usize> = (0..whole.len()).collect();
+    top.sort_by(|&a, &b| whole[b].total_cmp(&whole[a]));
+    let mut worst = 0f32;
+    for &i in &top[..10] {
+        worst = worst.max((whole[i] - steps[i]).abs());
+        println!("{i:>7} {:>9.4} {:>9.4}  {:?}", whole[i], steps[i], tok.decode(&[i as u32], false));
+    }
+    println!("{} tokens, last {k} one by one: worst gap over the top 10 {worst:.4}", ids.len());
     Ok(())
 }
 
@@ -1246,11 +1294,16 @@ impl Engine<'_> {
         }
         let a = if on {
             if self.ablation.is_none() {
-                let layers = match &self.backend {
-                    Backend::Cpu(m, _) => m.cfg.n_layers,
-                    Backend::Gpu(m, _) => m.cfg.n_layers,
+                let cfg = match &self.backend {
+                    Backend::Cpu(m, _) => &m.cfg,
+                    Backend::Gpu(m, _) => &m.cfg,
                     Backend::InklingGpu(..) => return Err("refusal ablation is not supported for Inkling 2 yet".into()),
                 };
+                // (Qwen4's residual is four hyper-connection streams: one direction does not apply to it as is)
+                if cfg.hc.is_some() {
+                    return Err("refusal ablation is not supported for Qwen4 yet".into());
+                }
+                let layers = cfg.n_layers;
                 let a = ablate::Ablation::load(&self.path, layers)?.ok_or("no refusal direction for this model yet (ghost-infer ablate-find)")?;
                 self.ablation = Some(Arc::new(a));
             }
@@ -1307,7 +1360,8 @@ fn argmax(logits: &[f32]) -> u32 {
 
 fn top(path: &PathBuf, text: &str, gpu: bool) -> Result<(), String> {
     let g = Gguf::open(path)?;
-    let mut engine = load(&g, gpu, 4096)?;
+    // room for long prompts too (a token is rarely under two characters)
+    let mut engine = load(&g, gpu, (text.len() / 2 + 64).max(4096))?;
     let ids = engine.tok.encode(text);
     engine.backend.prefill(&ids)?;
     let logits = engine.backend.logits();
@@ -1477,23 +1531,26 @@ struct ChatFormat {
     inkling: bool,
     /// earlier replies keep their thinking unless a request says otherwise (Qwen3.8's preserve_thinking)
     keep_thinking: bool,
+    /// Qwen4's ChatML: a first system turn "Reasoning effort is set to high." (or off), the reply opened with
+    /// <think> (and closed at once when thinking is off), no newlines around the tags
+    qwen4: bool,
 }
 
 impl ChatFormat {
     fn detect(g: &Gguf) -> Result<ChatFormat, String> {
         let tpl = g.get("tokenizer.chat_template").and_then(Value::as_str).unwrap_or("");
         if tpl.contains("<|message_user|>") && tpl.contains("<|content_text|>") {
-            return Ok(ChatFormat { default_system: None, thinking: true, glm: false, coder: false, mistral: false, llama3: false, inkling: true, keep_thinking: false });
+            return Ok(ChatFormat { default_system: None, thinking: true, glm: false, coder: false, mistral: false, llama3: false, inkling: true, keep_thinking: false, qwen4: false });
         }
         let glm = tpl.contains("[gMASK]") && tpl.contains("<|assistant|>");
         if glm {
-            return Ok(ChatFormat { default_system: None, thinking: tpl.contains("enable_thinking"), glm, coder: false, mistral: false, llama3: false, inkling: false, keep_thinking: false });
+            return Ok(ChatFormat { default_system: None, thinking: tpl.contains("enable_thinking"), glm, coder: false, mistral: false, llama3: false, inkling: false, keep_thinking: false, qwen4: false });
         }
         if !tpl.contains("<|im_start|>") && tpl.contains("[INST]") {
-            return Ok(ChatFormat { default_system: None, thinking: false, glm: false, coder: false, mistral: true, llama3: false, inkling: false, keep_thinking: false });
+            return Ok(ChatFormat { default_system: None, thinking: false, glm: false, coder: false, mistral: true, llama3: false, inkling: false, keep_thinking: false, qwen4: false });
         }
         if !tpl.contains("<|im_start|>") && tpl.contains("<|start_header_id|>") {
-            return Ok(ChatFormat { default_system: None, thinking: false, glm: false, coder: false, mistral: false, llama3: true, inkling: false, keep_thinking: false });
+            return Ok(ChatFormat { default_system: None, thinking: false, glm: false, coder: false, mistral: false, llama3: true, inkling: false, keep_thinking: false, qwen4: false });
         }
         if !tpl.contains("<|im_start|>") {
             return Err("this model's chat template is not ChatML, GLM's, Mistral's, Llama 3's or Inkling 2's; use --raw".into());
@@ -1507,10 +1564,14 @@ impl ChatFormat {
             (!text.is_empty() && !text.contains("{{") && !text.contains("{%")).then(|| text.to_string())
         });
         let coder = tpl.contains("<function=") && tpl.contains("<parameter=");
-        Ok(ChatFormat { default_system, thinking: tpl.contains("enable_thinking"), glm, coder, mistral: false, llama3: false, inkling: false, keep_thinking: tpl.contains("preserve_thinking is undefined or preserve_thinking is true") })
+        Ok(ChatFormat { default_system, thinking: tpl.contains("enable_thinking"), glm, coder, mistral: false, llama3: false, inkling: false, keep_thinking: tpl.contains("preserve_thinking is undefined or preserve_thinking is true"), qwen4: tpl.contains("Reasoning effort is set to ") })
     }
 
     fn first_turn(&self, system: Option<&str>, user: &str) -> String {
+        if self.qwen4 {
+            let sys = system.map(|s| format!("<|im_start|>system\n{s}<|im_end|>\n")).unwrap_or_default();
+            return format!("<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n{sys}{}", self.next_turn(user));
+        }
         if self.inkling {
             let sys = system.map(|s| format!("<|message_system|><|content_text|>{s}<|end_message|>")).unwrap_or_default();
             return format!("{sys}<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>{}", self.next_turn(user));
@@ -1549,6 +1610,9 @@ impl ChatFormat {
     }
 
     fn next_turn(&self, user: &str) -> String {
+        if self.qwen4 {
+            return format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>");
+        }
         if self.inkling {
             return format!("<|message_user|><|content_text|>{user}<|end_message|>");
         }
@@ -1587,6 +1651,9 @@ fn print_stats(st: &Stats) {
 /// `ghost-infer ablate-find <model> <prompt dir>`: the model's refusal direction (ablate.rs).
 fn ablate_find(model: &Path, data: &Path) -> Result<(), String> {
     let g = Gguf::open(model)?;
+    if Config::from_gguf(&g)?.hc.is_some() {
+        return Err("refusal ablation is not supported for Qwen4 yet (its residual is four hyper-connection streams)".into());
+    }
     let fmt = ChatFormat::detect(&g)?;
     let tok = Tokenizer::from_gguf(&g)?;
     let mut stop: Vec<u32> = tok.eos_id.into_iter().collect();

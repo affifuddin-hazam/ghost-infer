@@ -188,7 +188,7 @@ fn matrix<'g>(g: &'g Gguf, name: &str) -> Result<Matrix<'g>, String> {
     if t.dims.len() != 2 {
         return Err(format!("tensor {name} is not 2-D"));
     }
-    Ok(Matrix { data: &g.mmap[t.offset..t.offset + t.n_bytes], ty: t.ty, cols: t.dims[0] as usize, rows: t.dims[1] as usize })
+    Ok(Matrix { data: g.data(t), ty: t.ty, cols: t.dims[0] as usize, rows: t.dims[1] as usize })
 }
 
 fn experts<'g>(g: &'g Gguf, name: &str) -> Result<Vec<Matrix<'g>>, String> {
@@ -199,7 +199,7 @@ fn experts<'g>(g: &'g Gguf, name: &str) -> Result<Vec<Matrix<'g>>, String> {
     let [cols, rows, n] = t.dims[..] else { return Err(format!("tensor {name} is not 3-D")) };
     let (cols, rows, n) = (cols as usize, rows as usize, n as usize);
     let bytes = t.n_bytes / n;
-    Ok((0..n).map(|e| Matrix { data: &g.mmap[t.offset + e * bytes..t.offset + (e + 1) * bytes], ty: t.ty, rows, cols }).collect())
+    Ok((0..n).map(|e| Matrix { data: &g.data(t)[e * bytes..(e + 1) * bytes], ty: t.ty, rows, cols }).collect())
 }
 
 fn vector(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
@@ -209,7 +209,7 @@ fn vector(g: &Gguf, name: &str) -> Result<Vec<f32>, String> {
     }
     let n = t.n_elements() as usize;
     let mut out = vec![0f32; n];
-    Matrix { data: &g.mmap[t.offset..t.offset + t.n_bytes], ty: t.ty, rows: 1, cols: n }.row_f32(0, &mut out);
+    Matrix { data: g.data(t), ty: t.ty, rows: 1, cols: n }.row_f32(0, &mut out);
     Ok(out)
 }
 
@@ -219,6 +219,10 @@ fn opt_vector(g: &Gguf, name: &str) -> Result<Option<Vec<f32>>, String> {
 
 impl<'a> Inkling<'a> {
     pub fn load(g: &'a Gguf) -> Result<Inkling<'a>, String> {
+        // its experts are read by address and from the file as one (own_experts, the GPU's uploads)
+        if g.shards().len() > 1 {
+            return Err("a split Inkling 2 file is not supported yet: merge its parts into one (llama-gguf-split --merge)".into());
+        }
         let c = Cfg::from_gguf(g)?;
         let mut layers = Vec::with_capacity(c.n_layers);
         for i in 0..c.n_layers {
@@ -807,7 +811,7 @@ pub fn moe_bench(path: &std::path::Path, layer: usize, passes: usize) -> Result<
     let g = Gguf::open(path)?;
     let mut m = Inkling::load(&g)?;
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    m.own_experts(layer, &file, g.mmap.as_ptr() as usize)?;
+    m.own_experts(layer, &file, g.shards()[0].mmap.as_ptr() as usize)?;
     let c = m.c.clone();
     let l = &m.layers[layer];
     let mut s = 12345u64;

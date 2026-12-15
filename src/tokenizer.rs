@@ -282,7 +282,8 @@ impl Tokenizer {
             "qwen2" => PreTokenizer::Qwen2,
             // Llama 3's regex is GLM-4's
             "glm4" | "llama-bpe" => PreTokenizer::Glm4,
-            "qwen35" => PreTokenizer::Qwen35,
+            // Qwen4 ("qwen4"): llama.cpp reads it as Qwen3.5's
+            "qwen35" | "qwen4" => PreTokenizer::Qwen35,
             "inkling2" | "gpt-4o" => PreTokenizer::Gpt4o,
             _ => PreTokenizer::Gpt2,
         };

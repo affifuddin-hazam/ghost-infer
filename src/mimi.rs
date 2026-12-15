@@ -16,7 +16,7 @@ fn floats(g: &Gguf, name: &str) -> Result<(Vec<f32>, Vec<usize>), String> {
     let t = g.tensor(name).ok_or_else(|| format!("mimi.gguf: missing tensor {name}"))?;
     let n = t.n_elements() as usize;
     let mut v = vec![0f32; n];
-    Matrix { data: &g.mmap[t.offset..t.offset + t.n_bytes], ty: t.ty, rows: 1, cols: n }.row_f32(0, &mut v);
+    Matrix { data: g.data(t), ty: t.ty, rows: 1, cols: n }.row_f32(0, &mut v);
     // torch order (outermost first)
     Ok((v, t.dims.iter().rev().map(|&d| d as usize).collect()))
 }

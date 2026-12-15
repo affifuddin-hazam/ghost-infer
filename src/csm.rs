@@ -59,7 +59,7 @@ fn info(g: &Gguf, name: &str) -> Result<TensorInfo, String> {
 }
 
 fn table<'a>(g: &'a Gguf, t: &TensorInfo) -> Matrix<'a> {
-    Matrix { data: &g.mmap[t.offset..t.offset + t.n_bytes], ty: t.ty, cols: t.dims[0] as usize, rows: t.dims[1] as usize }
+    Matrix { data: g.data(t), ty: t.ty, cols: t.dims[0] as usize, rows: t.dims[1] as usize }
 }
 
 impl Csm {
