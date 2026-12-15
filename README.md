@@ -47,6 +47,7 @@ On an 8 GB RTX 2060 SUPER with 24 GB of RAM, on the same GGUF files:
 | Qwen3.6-35B-A3B, 16.8 GB: bigger than the GPU | **80.5 tokens/s** | 39.5 | 34.7 |
 | Qwen3-30B-A3B, 13.7 GB: bigger than the GPU | **68.7 tokens/s** | 29.5 | 26.9 |
 | Qwen3.5-35B-A3B Claude-4.6-Opus distill, 16.8 GB | **76.4 tokens/s** | not measured | not measured |
+| Qwen4-35B-A3B, Q2_K, 27.9 GB: bigger than the GPU † | **53.4 tokens/s** | 23.3 | not measured |
 | Qwen3-Coder-30B-A3B, 14.7 GB \* | **32.7 / 47.3** | not measured | not measured |
 | Qwen3-Coder-Next 80B, 22 GB: bigger than the RAM \* | **11.8 / 14.5** | 9.3 / 12.4 | not measured |
 
@@ -55,8 +56,9 @@ On an 8 GB RTX 2060 SUPER with 24 GB of RAM, on the same GGUF files:
 prompts (code, an explanation, a code review, a summary, a chat, a word problem, SQL) through each engine's API,
 the median of two rounds, llama.cpp at its best `--n-cpu-moe` setting (24); i1-Q3_K_M files. Rows marked \*:
 measured 2026-11-10 with 16 GB of RAM and ghost-infer 0.3.0, tokens/s writing code / writing a long answer, the
-second (warm) of two runs, llama.cpp with its automatic GPU split. Method and more results in
-[Benchmarks](docs/benchmarks.md).</sub>
+second (warm) of two runs, llama.cpp with its automatic GPU split. † Measured 2026-12-14 against llama.cpp
+b12648 (`-ngl 99 -ot exps=CPU -fa on`), the median over short chat prompts (`scripts/bench-moe.py`), with other programs
+running beside it. Method and more results in [Benchmarks](docs/benchmarks.md).</sub>
 
 ## Models bigger than your GPU
 
@@ -171,6 +173,21 @@ Experimental, and for now from source only: it trains with Python and PyTorch on
 
 ## What's new
 
+New since 0.5.0:
+
+- **Qwen4-35B-A3B.** Its hyper-connections (four residual streams), its 10.9 GB n-gram table (read from disk, 16
+  rows a token) and its sparse attention (QSA) run on the CPU and the GPU, with the same next tokens as
+  llama.cpp. On an 8 GB RTX 2060 SUPER, ggml-org's Q2_K writes at 53.4 tokens/s (llama.cpp b12648: 23.3) and
+  reads a 1,500-token prompt at 691 (345). Split GGUFs and Q2_K load directly.
+- **Qwen4 past 2K tokens.** Sparse attention picks the 512 best blocks of 4 for every token on the GPU, so long
+  chats keep their speed: a fact 6,500 tokens back is recalled, and at that length llama.cpp reads 49.9 tokens/s
+  and writes 1.4, ghost-infer about 420 and 25 to 36.
+- **Long prompts a layer at a time.** A prompt longer than 4,096 tokens runs each layer over all of it before the
+  next, so the experts the GPU does not hold are read from RAM or disk once per prompt instead of once per 4,096
+  tokens: an 11,600-token prompt in 25 s instead of 36 to 44, with the same output bit for bit.
+- **Fixes.** Mixtures of experts on GPUs older than the RTX 20 series no longer hang: they pick experts on the
+  host (#12).
+
 New in 0.5.0:
 
 - **The chat page is the app in a browser.** The server's page has the desktop app's look and almost all of it:
@@ -254,8 +271,8 @@ The app offers these on its first start:
 | Qwen3-Coder-30B-A3B | 14.7 GB | Answers at once: fast for code |
 | Qwen3-4B-Instruct-2507 | 2.5 GB | Computers with less memory |
 
-Other GGUF files of Llama 3, Mistral Nemo, Qwen3, Qwen3-Next, Qwen3.5 / 3.6 and DeepSeek-style models such as
-GLM-4.7-Flash run too, in Q3_K to Q8_0 or the 2-bit IQ2 formats: [the full list](docs/building.md#supported-models).
+Other GGUF files of Llama 3, Mistral Nemo, Qwen3, Qwen3-Next, Qwen3.5 / 3.6, Qwen4-35B-A3B and DeepSeek-style
+models such as GLM-4.7-Flash run too, in Q2_K to Q8_0 or the 2-bit IQ2 formats: [the full list](docs/building.md#supported-models).
 3-bit files stay 3-bit on the GPU, so a 12B Q3_K_M runs on an 8 GB card.
 
 ## Requirements
@@ -274,6 +291,7 @@ works too, built from source (engine and server, with the CUDA toolkit): see [Bu
 ## Roadmap
 
 - Inkling 2 Mini in the chat page, the app and the server
+- Qwen4: drafting with its MTP head, and in the app's model list
 - The desktop app on Linux
 - More architectures (Gemma) and formats (Q4_0, the other IQ quants)
 - Constrained decoding for tool calls
