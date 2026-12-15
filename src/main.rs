@@ -1,3 +1,4 @@
+mod ablate;
 mod csm;
 mod cuda;
 mod gguf;
@@ -27,7 +28,7 @@ mod whisper;
 mod yue2;
 
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -112,6 +113,8 @@ struct Opts {
     prompt_len: usize,
     gpu: bool,
     no_think: bool,
+    /// take the refusal direction out of the residual stream (ablate.rs; needs ablate-find first)
+    ablate: bool,
     draft: Option<PathBuf>,
     draft_k: usize,
     host: String,
@@ -148,6 +151,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         prompt_len: 256,
         gpu: false,
         no_think: false,
+        ablate: false,
         draft: None,
         draft_k: 3,
         host: "127.0.0.1".into(),
@@ -184,6 +188,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--special" => o.show_special = true,
             "--gpu" => o.gpu = true,
             "--no-think" => o.no_think = true,
+            "--ablate" => o.ablate = true,
             "--draft" => o.draft = Some(PathBuf::from(val(a)?)),
             "--draft-k" => o.draft_k = num(val(a)?, a)? as usize,
             "--no-lookup" => lookup::set_off(),
@@ -222,6 +227,7 @@ fn main() -> ExitCode {
         Some("meta") if rest.len() == 2 => meta(&PathBuf::from(&rest[0]), &rest[1]),
         Some("dequant") if rest.len() == 3 || (rest.len() == 4 && rest[3] == "--unfold") => dequant(&PathBuf::from(&rest[0]), &rest[1], &rest[2], rest.len() == 4),
         Some("tokenize") if rest.len() == 2 => tokenize(&PathBuf::from(&rest[0]), &rest[1]),
+        Some("ablate-find") if rest.len() == 2 => ablate_find(&PathBuf::from(&rest[0]), &PathBuf::from(&rest[1])),
         Some("gpubench") if rest.len() == 1 => Gguf::open(&PathBuf::from(&rest[0])).and_then(|g| {
             let m = cuda::GpuModel::load(&g, Config::from_gguf(&g)?)?;
             let mut s = cuda::GpuSession::new(&m.cfg, 256)?;
@@ -654,6 +660,11 @@ struct Engine<'a> {
     parked: Vec<Parked>,
     /// counts parks, so `Parked::used` orders them by age
     clock: u64,
+    /// the model file (its refusal direction sits next to it: ablate.rs)
+    path: PathBuf,
+    /// refusal ablation: the direction once loaded, and whether the caches were read with it
+    ablation: Option<Arc<ablate::Ablation>>,
+    ablating: bool,
 }
 
 /// A conversation the GPU is not holding: its tokens and what it left in the caches, kept in system memory so
@@ -732,6 +743,9 @@ fn load_with_draft<'a>(g: &'a Gguf, gpu: bool, ctx: usize, draft: Option<&PathBu
             openings: Vec::new(),
             parked: Vec::new(),
             clock: 0,
+            path: g.path.clone(),
+            ablation: None,
+            ablating: false,
         });
     }
     // the models first, then their sessions, so that an automatic context knows what is left
@@ -801,7 +815,7 @@ fn load_with_draft<'a>(g: &'a Gguf, gpu: bool, ctx: usize, draft: Option<&PathBu
             }
         }
     }
-    Ok(Engine { backend, tok: Arc::new(tok), stop, draft, hist: Vec::new(), lookup: Default::default(), pace: Default::default(), openings: Vec::new(), parked: Vec::new(), clock: 0 })
+    Ok(Engine { backend, tok: Arc::new(tok), stop, draft, hist: Vec::new(), lookup: Default::default(), pace: Default::default(), openings: Vec::new(), parked: Vec::new(), clock: 0, path: g.path.clone(), ablation: None, ablating: false })
 }
 
 impl Engine<'_> {
@@ -1272,6 +1286,43 @@ fn lookup_decode(backend: &mut Backend, lk: &mut lookup::Lookup, pace: &mut look
 }
 
 impl Engine<'_> {
+    /// Refusal ablation on or off for the next prompts (the server's per-request "ablate"). Every cache was read
+    /// the other way, so a switch forgets the conversation, the kept openings and the parked conversations.
+    fn set_ablate(&mut self, on: bool) -> Result<(), String> {
+        if on == self.ablating {
+            return Ok(());
+        }
+        let a = if on {
+            if self.ablation.is_none() {
+                let cfg = match &self.backend {
+                    Backend::Cpu(m, _) => &m.cfg,
+                    Backend::Gpu(m, _) => &m.cfg,
+                    Backend::InklingGpu(..) => return Err("refusal ablation is not supported for Inkling 2 yet".into()),
+                };
+                // (Qwen4's residual is four hyper-connection streams: one direction does not apply to it as is)
+                if cfg.hc.is_some() {
+                    return Err("refusal ablation is not supported for Qwen4 yet".into());
+                }
+                let layers = cfg.n_layers;
+                let a = ablate::Ablation::load(&self.path, layers)?.ok_or("no refusal direction for this model yet (ghost-infer ablate-find)")?;
+                self.ablation = Some(Arc::new(a));
+            }
+            self.ablation.clone()
+        } else {
+            None
+        };
+        match &mut self.backend {
+            Backend::Cpu(_, s) => s.ablate = a,
+            Backend::Gpu(_, s) => s.set_ablate(a.as_deref())?,
+            Backend::InklingGpu(..) => return Err("refusal ablation is not supported for Inkling 2 yet".into()),
+        }
+        self.ablating = on;
+        self.reset();
+        self.openings.clear();
+        self.parked.clear();
+        Ok(())
+    }
+
     /// Forgets the conversation, in the draft model too.
     fn reset(&mut self) {
         self.backend.reset();
@@ -1547,6 +1598,17 @@ impl ChatFormat {
         s
     }
 
+    /// `first_turn` with the reply's thinking switched off where the template has the switch (Qwen3's empty
+    /// think block; GLM's next_turn closes it already).
+    fn first_turn_no_think(&self, system: Option<&str>, user: &str) -> String {
+        let s = self.first_turn(system, user);
+        if self.thinking && !self.glm && !self.inkling && !self.mistral && !self.llama3 {
+            s + "<think>\n\n</think>\n\n"
+        } else {
+            s
+        }
+    }
+
     fn next_turn(&self, user: &str) -> String {
         if self.qwen4 {
             return format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>");
@@ -1586,13 +1648,45 @@ fn print_stats(st: &Stats) {
     }
 }
 
+/// `ghost-infer ablate-find <model> <prompt dir>`: the model's refusal direction (ablate.rs).
+fn ablate_find(model: &Path, data: &Path) -> Result<(), String> {
+    let g = Gguf::open(model)?;
+    if Config::from_gguf(&g)?.hc.is_some() {
+        return Err("refusal ablation is not supported for Qwen4 yet (its residual is four hyper-connection streams)".into());
+    }
+    let fmt = ChatFormat::detect(&g)?;
+    let tok = Tokenizer::from_gguf(&g)?;
+    let mut stop: Vec<u32> = tok.eos_id.into_iter().collect();
+    for t in ["<|im_end|>", "<|eot_id|>", "</s>", "<|endoftext|>", "<|user|>"] {
+        stop.extend(tok.token_id(t));
+    }
+    drop(g);
+    ablate::find(model, data, &|p| fmt.first_turn_no_think(None, p), stop)
+}
+
+/// The engine's CPU session takes the model's refusal direction, when --ablate asks for it.
+fn apply_ablate(o: &Opts, engine: &mut Engine) -> Result<(), String> {
+    if !o.ablate {
+        return Ok(());
+    }
+    engine.set_ablate(true)
+}
+
 fn run(o: &Opts) -> Result<(), String> {
     let prompt = o.prompt.as_deref().ok_or("run needs -p <prompt>")?;
     let t = Instant::now();
     let g = Gguf::open(&o.model)?;
     let mut engine = load_with_draft(&g, o.gpu, o.ctx.unwrap_or(2048), o.draft.as_ref(), o.draft_k)?;
     warn_draft_unused(o);
-    let text = if o.raw { prompt.to_string() } else { ChatFormat::detect(&g)?.first_turn(o.system.as_deref(), prompt) };
+    apply_ablate(o, &mut engine)?;
+    let fmt = ChatFormat::detect(&g);
+    let text = if o.raw {
+        prompt.to_string()
+    } else if o.no_think {
+        fmt?.first_turn_no_think(o.system.as_deref(), prompt)
+    } else {
+        fmt?.first_turn(o.system.as_deref(), prompt)
+    };
     let ids = engine.tok.encode(&text);
     eprintln!("[loaded {} on {} in {:.2}s]", g.get("general.name").and_then(Value::as_str).unwrap_or("model"), engine.backend.describe(), t.elapsed().as_secs_f64());
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, o.seed);

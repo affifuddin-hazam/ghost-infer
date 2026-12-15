@@ -225,6 +225,7 @@ pub fn tr(en: &'static str) -> &'static str {
         "Type a message" => "输入消息",
         "Connecting…" => "连接中…",
         "Quick" => "快速",
+        "Unfiltered" => "无过滤",
         "Think" => "思考",
         "Thought" => "已思考",
         "Thinking…" => "思考中…",

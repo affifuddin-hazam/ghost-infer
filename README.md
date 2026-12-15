@@ -185,6 +185,10 @@ New since 0.5.0:
 - **Long prompts a layer at a time.** A prompt longer than 4,096 tokens runs each layer over all of it before the
   next, so the experts the GPU does not hold are read from RAM or disk once per prompt instead of once per 4,096
   tokens: an 11,600-token prompt in 25 s instead of 36 to 44, with the same output bit for bit.
+- **An Unfiltered switch.** `ghost-infer ablate-find <model> <prompt folder>` finds a model's refusal direction
+  from harmful and harmless prompts (not included) and saves it beside the model; the chat page, the app
+  (Unfiltered chip) and `run --ablate` then take it out of the residual stream at run time, with no second
+  download. Not for Qwen4 or Inkling 2 yet.
 - **Fixes.** Mixtures of experts on GPUs older than the RTX 20 series no longer hang: they pick experts on the
   host (#12).
 
