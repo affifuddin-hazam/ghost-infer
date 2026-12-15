@@ -106,6 +106,8 @@ struct Style {
     spoken: bool,
     /// a repetition penalty (above 1; Sampler::with_repetition) over the prompt and the reply
     repetition: f32,
+    /// refusal ablation (ablate.rs): Some(on) switches it for this reply and after; None keeps it as it is
+    ablate: Option<bool>,
 }
 
 /// The voice tags a spoken reply keeps, as it is written: one pause and one sound at most, and only ones the
@@ -211,6 +213,7 @@ struct Loaded {
     inkling: bool,  // Inkling 2's chat format (<|message_user|><|content_text|>...<|end_message|>)
     coder: bool,   // Qwen3-Coder's tool format (XML) instead of Qwen3's (JSON)
     keep_thinking: bool, // earlier replies keep their thinking (Qwen3.8: preserve_thinking, on unless turned off)
+    ablate_ready: bool,  // a refusal direction sits next to the model file (ablate-find): the "ablate" switch works
     backend: String, // where it runs, e.g. "GPU NVIDIA GeForce RTX 2060 SUPER (sm_75, ...)"
     about: Json,     // what the model is, from its file (about_model)
     tok: Arc<crate::tokenizer::Tokenizer>, // to count a prompt's tokens before sending it (the agent fits chats to the context)
@@ -622,6 +625,7 @@ fn loaded(id: &str, g: &crate::gguf::Gguf, engine: &Engine) -> Loaded {
         inkling: fmt.as_ref().is_some_and(|f| f.inkling),
         coder: fmt.as_ref().is_some_and(|f| f.coder),
         keep_thinking: fmt.as_ref().is_some_and(|f| f.keep_thinking),
+        ablate_ready: crate::ablate::Ablation::path_for(&g.path).is_file(),
         backend: engine.backend.describe(),
         about: about_model(g, id),
         tok: engine.tok.clone(),
@@ -707,6 +711,12 @@ fn run(engine: &mut Engine, model: &str, job: Job) {
         let _ = job.events.send(Event::Text(text));
         let _ = job.events.send(Event::Done { finish: "stop", prompt_tokens: 0, completion_tokens: 0 });
         return;
+    }
+    if let Some(on) = job.style.ablate {
+        if let Err(e) = engine.set_ablate(on) {
+            let _ = job.events.send(Event::Error(400, e));
+            return;
+        }
     }
     let t0 = Instant::now();
     let ids = engine.tok.encode(&job.prompt);
@@ -1916,6 +1926,8 @@ fn handle(mut conn: TcpStream, work: &mpsc::Sender<Work>, shared: &Shared) -> Re
                 ("thinking", Json::Bool(current.as_ref().is_some_and(|c| c.thinking))),
                 // Qwen3 also reads "/no_think" in a message as switching thinking off; GLM does not
                 ("no_think_tag", Json::Bool(current.as_ref().is_some_and(|c| c.thinking && !c.glm))),
+                // a refusal direction is ready: requests may send "ablate": true (ablate.rs)
+                ("ablate", Json::Bool(current.as_ref().is_some_and(|c| c.ablate_ready))),
                 ("about", current.as_ref().map(|c| c.about.clone()).unwrap_or(Json::Null)),
                 // the speech model (--tts), whose voice the chat page can read replies in
                 ("speech", voice_names.0.as_deref().map_or(Json::Null, str)),
@@ -2082,6 +2094,7 @@ fn handle(mut conn: TcpStream, work: &mpsc::Sender<Work>, shared: &Shared) -> Re
             sentences: f("max_sentences").unwrap_or(0.0) as usize,
             spoken: false,
             repetition: f("repetition_penalty").or_else(|| f("repeat_penalty")).unwrap_or(defaults.4 as f64) as f32,
+            ablate: body.get("ablate").and_then(Json::as_bool),
         },
         stop,
         lead,

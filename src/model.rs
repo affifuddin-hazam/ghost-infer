@@ -725,6 +725,12 @@ pub struct Session {
     head_out: Vec<f32>,
     pub logits: Vec<f32>,
     rope_inv_freq: Vec<f32>,
+    /// refusal ablation: the residual stream loses its component along the direction before each read
+    /// (ablate.rs); None: the model as it is
+    pub ablate: Option<std::sync::Arc<crate::ablate::Ablation>>,
+    /// when Some: each layer's input and the final residual of the batch's last row, (n_layers + 1) x dim,
+    /// filled by the next forward pass (ablate.rs reads it to find the direction)
+    pub capture: Option<Vec<f32>>,
 }
 
 impl Session {
@@ -766,6 +772,19 @@ impl Session {
             head_out: Vec::new(),
             logits: vec![0.0; cfg.vocab],
             rope_inv_freq: (0..half).map(|i| cfg.rope_base.powf(-(2.0 * i as f32) / cfg.rope_dim as f32) / cfg.rope_freqs.as_ref().map_or(1.0, |f| f[i])).collect(),
+            ablate: None,
+            capture: None,
+        }
+    }
+
+    /// The ablation and the capture at one read of the residual stream: `slot` is the layer whose input this
+    /// is (n_layers: the output norm's), `layer` the layer for the ablation's range.
+    fn residual_read(&mut self, dim: usize, n: usize, slot: usize, layer: usize) {
+        if let Some(a) = self.ablate.as_ref() {
+            a.project(&mut self.x[..n * dim], dim, layer);
+        }
+        if let Some(cap) = self.capture.as_mut() {
+            cap[slot * dim..(slot + 1) * dim].copy_from_slice(&self.x[(n - 1) * dim..n * dim]);
         }
     }
 
@@ -996,6 +1015,7 @@ impl Model<'_> {
         for (l, layer) in self.layers.iter().enumerate() {
             let lf = self.fold.as_ref().map_or(LayerFold::default(), |f| f.layers[l]);
             // --- attention ---
+            s.residual_read(dim, n, l, l);
             profile::time(1, || {
                 rms_norm_rows(&mut s.xb, &s.x, &layer.attn_norm, c.norm_eps);
                 s.xq.quantize(&s.xb, dim);
@@ -1102,6 +1122,9 @@ impl Model<'_> {
             });
 
             // --- feed-forward (SwiGLU) ---
+            if let Some(a) = s.ablate.as_ref() {
+                a.project(&mut s.x[..n * dim], dim, l);
+            }
             profile::time(1, || {
                 rms_norm_rows(&mut s.xb, &s.x, &layer.ffn_norm, c.norm_eps);
                 if lf.ffn_in {
@@ -1170,6 +1193,7 @@ impl Model<'_> {
             });
         }
 
+        s.residual_read(dim, n, self.layers.len(), self.layers.len().saturating_sub(1));
         if want_logits {
             profile::time(7, || {
                 let last = &s.x[(n - 1) * dim..n * dim];

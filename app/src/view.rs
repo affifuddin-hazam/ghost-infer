@@ -130,6 +130,7 @@ mod ic {
     pub const GLOBE: char = '\u{E774}';
     pub const PC: char = '\u{E7F8}';
     pub const BOLT: char = '\u{E945}';
+    pub const UNLOCK: char = '\u{E785}';
     pub const CHECK: char = '\u{E73E}';
     pub const CANCEL: char = '\u{E711}';
     pub const CHAT: char = '\u{E8BD}';
@@ -1974,7 +1975,18 @@ impl App {
         } else {
             container(folder).padding([4, 8]).into()
         };
-        let mut under = row![folder, Space::new().width(Fill), model, think, mode].spacing(2).align_y(Alignment::Center).padding(Padding { top: 8.0, right: 4.0, bottom: 0.0, left: 4.0 });
+        // refusal ablation, for a model with a direction (ablate-find): answers without refusing
+        let unfiltered = self.ablate_ready.then(|| {
+            button(row![icon(ic::UNLOCK, 11).color(if self.ablate { s.accent } else { s.faint }), text(tr("Unfiltered")).size(13).color(if self.ablate { s.text } else { s.muted })].spacing(6).align_y(Alignment::Center))
+                .on_press(Message::ToggleAblate)
+                .padding([4, 8])
+                .style(move |_, st| row_style(s, st, false))
+        });
+        let mut under = row![folder, Space::new().width(Fill), model, think];
+        if let Some(u) = unfiltered {
+            under = under.push(u);
+        }
+        let mut under = under.push(mode).spacing(2).align_y(Alignment::Center).padding(Padding { top: 8.0, right: 4.0, bottom: 0.0, left: 4.0 });
         // how full the context is, as Claude shows it: a ring, its numbers on hover, the side panel on a click
         let (used, total) = self.context;
         if total > 0.0 {

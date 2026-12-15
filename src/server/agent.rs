@@ -1470,6 +1470,7 @@ impl Request {
                 sentences: f("max_sentences").map(|n| n as usize).unwrap_or(if maya { MAYA_SENTENCES } else { 0 }),
                 spoken: maya,
                 repetition: 1.0,
+                ablate: b.get("ablate").and_then(Json::as_bool),
             },
             max_tokens: f("max_tokens").map(|n| n.max(1.0) as usize).unwrap_or(shared.defaults.3),
             groups: match b.get("tools").and_then(Json::as_array) {

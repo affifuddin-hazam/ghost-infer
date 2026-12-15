@@ -716,6 +716,9 @@ struct App {
     shown: usize,
     composer: text_editor::Content,
     thinking: bool,
+    /// refusal ablation asked for (the Unfiltered chip), and whether the loaded model has a direction for it
+    ablate: bool,
+    ablate_ready: bool,
     busy: Option<task::Handle>,
     started: Option<Instant>,
     chunks: usize,               // text pieces of this round so far (about one token each)
@@ -880,6 +883,7 @@ enum Message {
     Agent(Json),
     ToggleThinkView(usize, usize), // a reply's round's thinking opened or closed
     ToggleThinking,
+    ToggleAblate,
     ShowEarlier,
     Link(String),
     ToggleSidebar,
@@ -1055,6 +1059,8 @@ impl App {
             shown: window(),
             composer: text_editor::Content::new(),
             thinking: true,
+            ablate: false,
+            ablate_ready: false,
             busy: None,
             started: None,
             chunks: 0,
@@ -1424,6 +1430,7 @@ impl App {
                 }
             }
             Message::ToggleThinking => self.thinking = !self.thinking,
+            Message::ToggleAblate => self.ablate = !self.ablate,
             Message::ShowEarlier => self.shown += SHOWN,
             Message::ToggleSidebar => self.sidebar = !self.sidebar,
             Message::Tick => {
@@ -2502,6 +2509,7 @@ impl App {
         self.voice_on = j.get("voice").and_then(Json::as_bool).unwrap_or(false);
         self.call_ready = name("call_model");
         self.together = j.get("together").and_then(Json::as_bool).unwrap_or(false);
+        self.ablate_ready = j.get("ablate").and_then(Json::as_bool).unwrap_or(false);
     }
 
     fn set_chats(&mut self, j: &Json) {
@@ -2904,6 +2912,9 @@ impl App {
             return Task::none();
         }
         let mut body = vec![("thinking", Json::Bool(self.thinking)), ("mode", str(MODES[self.perm].0)), ("max_tokens", num(16384.0)), ("preview", Json::Bool(true))];
+        if self.ablate_ready {
+            body.push(("ablate", Json::Bool(self.ablate)));
+        }
         match &self.chat {
             Some(id) => body.push(("chat", str(id))),
             // a new chat: the folder it works in from now on

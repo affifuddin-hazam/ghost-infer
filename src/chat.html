@@ -484,6 +484,7 @@
             <button type="button" class="chip" id="folderChip" title="The folder this chat works in"><svg class="icon"><use href="#i-folder"/></svg><span id="folderName">No folder</span></button>
             <button type="button" class="chip" id="modelChip" title="Model"><span id="modelName">Model</span><svg class="icon" style="width:12px"><use href="#i-down"/></svg></button>
             <button type="button" class="chip" id="thinkChip" aria-pressed="false" title="Think before answering"><svg class="icon"><use href="#i-bulb"/></svg><span class="lbl">Think</span></button>
+            <button type="button" class="chip" id="ablateChip" aria-pressed="false" title="Answer without refusing: takes the model's refusal direction out while it reads and writes (re-reads the chat once when switched)" hidden><svg class="icon"><use href="#i-unlock"/></svg><span class="lbl">Unfiltered</span></button>
             <button type="button" class="chip" id="modeChip" title="Permission mode"><span id="modeName">Manual</span></button>
             <button type="submit" class="send" id="send" aria-label="Send" disabled><svg class="icon"><use href="#i-up"/></svg></button>
           </div>
@@ -963,7 +964,7 @@ const S = {
   models: null, harness: { folders: [] }, system: null, background: { processes: [], jobs: [] },
   chats: [], chat: null, // {id, title, cwd, turns, parts, tokens, ctxLen}
   busy: null, status: null, procOut: null,
-  mode: store.get("mode", "manual"), thinking: store.get("thinking", false), workdir: store.get("workdir", null),
+  mode: store.get("mode", "manual"), thinking: store.get("thinking", false), ablate: store.get("ablate", false), workdir: store.get("workdir", null),
   files: [], editing: null,
   rail: innerWidth > 1180 && store.get("rail", true), // a narrow window starts with it closed: it would cover the chat
 };
@@ -1342,11 +1343,14 @@ function drawChips() {
   $("modelChip").classList.toggle("on", !!(m && !m.current && !m.loading));
   $("thinkChip").hidden = !(m && m.thinking);
   $("thinkChip").classList.toggle("on", S.thinking); $("thinkChip").setAttribute("aria-pressed", String(S.thinking));
+  $("ablateChip").hidden = !(m && m.ablate);
+  $("ablateChip").classList.toggle("on", S.ablate); $("ablateChip").setAttribute("aria-pressed", String(S.ablate));
   $("modeName").textContent = (MODES.find((x) => x[0] === S.mode) || MODES[1])[1];
   $("modeChip").classList.toggle("on", S.mode !== "manual");
   $("modelLine").textContent = m ? (m.current ? m.current : m.loading ? "Loading " + m.loading : "No model loaded") : "Connecting…";
 }
 $("thinkChip").onclick = () => { S.thinking = !S.thinking; store.set("thinking", S.thinking); drawChips(); };
+$("ablateChip").onclick = () => { S.ablate = !S.ablate; store.set("ablate", S.ablate); drawChips(); };
 
 // menus
 let pop = null;
@@ -1413,6 +1417,7 @@ async function send(again) {
   const m = S.models;
   if (!m || !m.current) { if (m && m.loading) toast("The model is still loading"); else $("modelChip").click(); return; }
   const body = { thinking: S.thinking, mode: S.mode, max_tokens: 16384, preview: true };
+  if (m.ablate) body.ablate = S.ablate;
   if (S.chat && S.chat.id) body.chat = S.chat.id;
   else { const cwd = chatCwd(); if (cwd) body.cwd = cwd; S.chat = { id: null, title: null, cwd, turns: [], parts: null, tokens: 0, ctxLen: m.context_length }; }
   if (text !== null) {

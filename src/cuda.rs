@@ -4192,6 +4192,16 @@ __global__ void delta_norm(float* __restrict__ o, const float* __restrict__ x, i
     }
 }
 
+// refusal ablation (ablate.rs): x[b] -= (x[b] · r) r, r of unit length. grid (tokens), block 256.
+__global__ void ablate_rows(float* __restrict__ x, const float* __restrict__ r, int dim) {
+    __shared__ float sh[32];
+    int b = blockIdx.x;
+    float s = 0.f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) s += x[(size_t)b * dim + i] * r[i];
+    s = block_sum(s, sh);
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) x[(size_t)b * dim + i] -= s * r[i];
+}
+
 // x[b] += sigmoid(w · xb[b]) * y[b]: the shared expert's output through its gate. grid (tokens), block 256.
 __global__ void gated_add(float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ w, const float* __restrict__ xb, int dim) {
     __shared__ float sh[32];
@@ -5669,6 +5679,7 @@ struct Kernels {
     delta_scan: Ptr,
     delta_norm: Ptr,
     gated_add: Ptr,
+    ablate_rows: Ptr,
     // 2-bit experts
     moe_gate_up_iq2: Ptr,
     moe_down_iq2: Ptr,
@@ -5912,6 +5923,7 @@ impl Kernels {
                 delta_scan: get("delta_scan")?,
                 delta_norm: get("delta_norm")?,
                 gated_add: get("gated_add")?,
+                ablate_rows: get("ablate_rows")?,
                 moe_gate_up_iq2: get("moe_gate_up_iq2")?,
                 moe_down_iq2: get("moe_down_iq2")?,
                 iq2_to_q8: get("iq2_to_q8")?,
@@ -9002,6 +9014,7 @@ impl GpuModel {
     /// input normed (s.xb, and as int8 for the cached experts) and the router's logits after it. The step's
     /// moe_ffn_rows then runs with `pre_done`.
     fn moe_pre(&self, l: usize, layer: &GpuLayer, s: &GpuSession) -> Result<(), String> {
+        self.ablate(l, 1, s)?;
         let (c, k) = (&self.cfg, &self.k);
         let cache = self.cache.borrow();
         let cache = cache.as_ref().ok_or("the expert cache is not made yet")?;
@@ -9376,7 +9389,19 @@ impl GpuModel {
     }
 
     /// Layer l's feed-forward, added to s.x.
+    /// The refusal direction out of s.x's `n` rows, when the session has one and `l` is in its range.
+    fn ablate(&self, l: usize, n: usize, s: &GpuSession) -> Result<(), String> {
+        match &s.ablate {
+            Some((r, from, to)) if (*from..*to).contains(&l) => {
+                let k = &self.k;
+                k.launch(k.ablate_rows, (n as u32, 1), 256, 0, &[Arg::P(s.x.ptr), Arg::P(r.ptr), Arg::I(self.cfg.dim as i32)])
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn ffn(&self, l: usize, layer: &GpuLayer, n: usize, s: &GpuSession) -> Result<(), String> {
+        self.ablate(l, n, s)?;
         match &layer.ffn {
             GpuFfn::Dense { gate_up, down } => self.swiglu_lora(gate_up, down, &layer.ffn_norm, &layer.lora, n, s),
             GpuFfn::Moe { .. } => {
@@ -9900,6 +9925,7 @@ impl GpuModel {
 
     /// Layer `l`'s attention (latent, Gated DeltaNet or full), its output projection added to s.x.
     fn layer_attn(&self, l: usize, layer: &GpuLayer, n: usize, s: &GpuSession, posp: u64, fixed_split: bool) -> Result<(), String> {
+        self.ablate(l, n, s)?;
         let c = &self.cfg;
         let hd = c.head_dim;
         let k = &self.k;
@@ -10006,6 +10032,7 @@ impl GpuModel {
 
     /// The pass's output: the last row normed (Hidden), and logits (Last, All) or their argmax (Argmax).
     fn output(&self, n: usize, s: &GpuSession, want: Out) -> Result<(), String> {
+        self.ablate(self.layers.len().saturating_sub(1), n, s)?;
         let (c, k) = (&self.cfg, &self.k);
         let dim = c.dim;
         if want != Out::None {
@@ -10081,6 +10108,9 @@ pub struct GpuSession {
     /// last layer's shared expert with the output, for Last, Argmax and Hidden
     moe_graphs: Vec<Ptr>,
     moe_tail: [Ptr; 3],
+    /// refusal ablation (ablate.rs): the direction on the GPU and its layers [from, to); set_ablate drops the
+    /// graphs, captured with or without its kernel
+    ablate: Option<(DeviceBuf, usize, usize)>,
     /// the GPU-routed step's mapped buffers: what moe_topk hands the host (back), and the weights and CPU sum
     /// moe_combine_n reads (route_in)
     route_back: Option<MappedBuf>,
@@ -10286,6 +10316,7 @@ impl GpuSession {
             graphs: [std::ptr::null_mut(); 3],
             moe_graphs: Vec::new(),
             moe_tail: [std::ptr::null_mut(); 3],
+            ablate: None,
             route_back: None,
             route_in: None,
             att_scr: att_scr?,
@@ -10307,6 +10338,21 @@ impl GpuSession {
         }
         self.drop_graphs(); // they hold the old addresses
         self.cap = cap;
+        Ok(())
+    }
+
+    /// The refusal direction for the next steps (None: off). The CUDA graphs are captured again.
+    pub fn set_ablate(&mut self, a: Option<&crate::ablate::Ablation>) -> Result<(), String> {
+        self.ablate = match a {
+            Some(a) => {
+                let buf = DeviceBuf::alloc(a.dir.len() * 4)?;
+                let api = api()?;
+                api.check(unsafe { (api.f.cuMemcpyHtoD_v2)(buf.ptr, a.dir.as_ptr() as *const c_void, a.dir.len() * 4) }, "ablation upload")?;
+                Some((buf, a.from, a.to))
+            }
+            None => None,
+        };
+        self.drop_graphs();
         Ok(())
     }
 
