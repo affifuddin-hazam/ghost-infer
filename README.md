@@ -173,7 +173,7 @@ Experimental, and for now from source only: it trains with Python and PyTorch on
 
 ## What's new
 
-New since 0.5.0:
+New in 0.6.0:
 
 - **Qwen4-35B-A3B.** Its hyper-connections (four residual streams), its 10.9 GB n-gram table (read from disk, 16
   rows a token) and its sparse attention (QSA) run on the CPU and the GPU, with the same next tokens as
